@@ -1,0 +1,52 @@
+model:
+  name: Skywork/Skywork-Reward-V2-Llama-3.1-8B
+  backbone_loader: auto_model
+  trust_remote_code: true
+  torch_dtype: bfloat16
+  device_map: auto
+  gradient_checkpointing: true
+  use_lora: true
+  lora_task_type: FEATURE_EXTRACTION
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.0
+  lora_target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+
+dataset:
+  name: dmpo_react
+  benchmark_name: ALFWorld
+  source_format: sft
+  data_file: /home/ehwkang/TBRM/benchmark_deps/DMPO/data/alfworld_sft.json
+  prepared_file: /home/ehwkang/TBRM/data/dmpo/alfworld_sft_stochastic_tbrm.jsonl
+  default_label: 1.0
+  shuffle_seed: 42
+  replay_buffer_size: 6000
+
+training:
+  seed: 42
+  gamma: 0.8
+  outer_iterations: 760
+  aux_updates_per_step: 4
+  trajectory_batch_size: 1
+  transition_batch_size: 4
+  replay_buffer_size: 512
+  learning_rate_q: 5.0e-5
+  learning_rate_xi: 1.0e-4
+  q_optimizer: adafactor
+  xi_optimizer: adamw
+  weight_decay: 0.0
+  max_state_length: 2048
+  temperature: 1.0
+
+output:
+  dir: /mnt/sdb1/ehwkang/TBRM/runs/skywork_reward_v2_llama3_1_8b_stochastic_tbrm_dmpo_alfworld
+  checkpoint_every: 20
+  log_every: 1
+
+evaluation:
+  seed: 123
+  max_trajectories: 140

@@ -1,0 +1,85 @@
+{
+  "source": "/home/ehwkang/TBRM/papers/DMPO_paper/arXiv-2406.14868v5/section/5_Experiments.tex",
+  "metrics": "average reward",
+  "noisy_setting": {
+    "llama_2_7b_chat": {
+      "dpo": {
+        "webshop": 0.641,
+        "scienceworld_seen": 0.601,
+        "scienceworld_unseen": 0.576,
+        "alfworld_seen": 0.474,
+        "alfworld_unseen": 0.540
+      },
+      "dmpo": {
+        "webshop": 0.666,
+        "scienceworld_seen": 0.619,
+        "scienceworld_unseen": 0.584,
+        "alfworld_seen": 0.433,
+        "alfworld_unseen": 0.550
+      }
+    },
+    "mistral_7b_instruct_v0_2": {
+      "dpo": {
+        "webshop": 0.637,
+        "scienceworld_seen": 0.700,
+        "scienceworld_unseen": 0.629,
+        "alfworld_seen": 0.745,
+        "alfworld_unseen": 0.883
+      },
+      "dmpo": {
+        "webshop": 0.643,
+        "scienceworld_seen": 0.708,
+        "scienceworld_unseen": 0.651,
+        "alfworld_seen": 0.742,
+        "alfworld_unseen": 0.888
+      }
+    }
+  },
+  "clean_setting_llama_2_7b_chat": {
+    "gpt_4": {
+      "webshop": 0.632,
+      "scienceworld_seen": 0.648,
+      "scienceworld_unseen": 0.644
+    },
+    "gpt_3_5_turbo": {
+      "webshop": 0.624,
+      "scienceworld_seen": 0.165,
+      "scienceworld_unseen": 0.130
+    },
+    "base": {
+      "webshop": 0.179,
+      "scienceworld_seen": 0.380,
+      "scienceworld_unseen": 0.310
+    },
+    "best_of_n": {
+      "webshop": 0.638,
+      "scienceworld_seen": 0.702,
+      "scienceworld_unseen": 0.576
+    },
+    "rft": {
+      "webshop": 0.636,
+      "scienceworld_seen": 0.716,
+      "scienceworld_unseen": 0.543
+    },
+    "ppo": {
+      "webshop": 0.642,
+      "scienceworld_seen": 0.594,
+      "scienceworld_unseen": 0.517
+    },
+    "sft": {
+      "webshop": 0.631,
+      "scienceworld_seen": 0.568,
+      "scienceworld_unseen": 0.560
+    },
+    "eto": {
+      "webshop": 0.698,
+      "scienceworld_seen": 0.685,
+      "scienceworld_unseen": 0.611
+    },
+    "dmpo": {
+      "webshop": 0.701,
+      "scienceworld_seen": 0.724,
+      "scienceworld_unseen": 0.617
+    }
+  }
+}

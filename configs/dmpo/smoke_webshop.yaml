@@ -1,0 +1,34 @@
+model:
+  name: sshleifer/tiny-gpt2
+  trust_remote_code: false
+  torch_dtype: float32
+  gradient_checkpointing: false
+  use_lora: false
+
+dataset:
+  name: dmpo_react
+  benchmark_name: WebShop
+  source_format: sft
+  data_file: /home/ehwkang/TBRM/benchmark_deps/DMPO/data/webshop_sft.json
+  prepared_file: /home/ehwkang/TBRM/data/dmpo/smoke_webshop.jsonl
+  max_trajectories: 2
+  shuffle_seed: 7
+
+training:
+  seed: 7
+  gamma: 0.8
+  outer_iterations: 1
+  aux_updates_per_step: 1
+  trajectory_batch_size: 1
+  transition_batch_size: 1
+  replay_buffer_size: 8
+  learning_rate_q: 1.0e-4
+  learning_rate_xi: 1.0e-4
+  weight_decay: 0.0
+  max_state_length: 256
+  temperature: 1.0
+
+output:
+  dir: /tmp/tbrm_dmpo_smoke/webshop
+  checkpoint_every: 1
+  log_every: 1
