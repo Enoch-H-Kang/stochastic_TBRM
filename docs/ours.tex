@@ -1,0 +1,1858 @@
+\documentclass[11pt]{article}
+
+% ACL mode: use [review] for anonymous review with line numbers.
+% For a non-anonymous preprint, change to \usepackage[preprint]{acl}.
+% For camera-ready/final, change to \usepackage[final]{acl} or \usepackage{acl}.
+\usepackage{acl}
+
+% Standard ACL package includes
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+
+% Paper-specific packages retained from the NeurIPS draft.
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amssymb}
+\usepackage{amsmath}
+\usepackage{amsthm}
+\usepackage{mathtools}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{nicefrac}
+\usepackage{enumerate}
+\usepackage{enumitem}
+\usepackage{xcolor}
+
+% Do not load geometry, parskip, hyperref, or url here: acl.sty controls ACL margins,
+% paragraph spacing, hyperlinks, captions, natbib citation style, and bibliography style.
+
+% If title/author block overflows, uncomment and adjust. Do not set below 5cm.
+% \setlength\titlebox{5cm}
+
+% Calligraphic shortcuts
+\newcommand{\cA}{\mathcal{A}}
+\newcommand{\cD}{\mathcal{D}}
+\newcommand{\cS}{\mathcal{S}}
+\newcommand{\cU}{\mathcal{U}}
+\newcommand{\cW}{\mathcal{W}}
+\newcommand{\cX}{\mathcal{X}}
+\newcommand{\cJ}{\mathcal{J}}
+\newcommand{\cF}{\mathcal{F}}
+\newcommand{\cL}{\mathcal{L}}
+\newcommand{\cQ}{\mathcal{Q}}
+\newcommand{\cN}{\mathcal{N}}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\Cov}{Cov}
+\newcommand{\PP}{\mathbb{P}}
+\newcommand{\1}{\mathbf{1}}
+
+% Blackboard-bold shortcuts
+\newcommand{\EE}{\mathbb{E}}
+\newcommand{\R}{\mathbb{R}}
+
+% Math operators
+\DeclareMathOperator{\supp}{supp}
+\DeclareMathOperator{\KL}{KL}
+
+% Other symbols
+\newcommand{\eps}{\varepsilon}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% THEOREMS
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}{Corollary}
+\newtheorem{proposition}{Proposition}
+
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\newtheorem{assumption}{Assumption}
+
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\title{Stochastic Trajectory Bellman Residual Minimization: 
+\\A Simple Method for Multi-turn Agentic Alignment}
+
+\author{
+  \textbf{Enoch Hyunwook Kang\textsuperscript{$\dagger$}},
+  \textbf{Kyoungseok Jang\textsuperscript{$\ddagger$}},
+  \textbf{Byungjun Park\textsuperscript{$\ddagger$}}
+\\
+\\
+  \textsuperscript{$\dagger$}Foster School of Business, University of Washington\\
+  \textsuperscript{$\ddagger$}Department of AI, Chung Ang University
+\\
+  \texttt{\normalsize{
+  ehwkang@uw.edu, ksjang@cau.ac.kr}
+  }
+}
+
+\begin{document}
+\maketitle
+\onecolumn
+
+
+\begin{abstract}
+Aligning LLMs as multi-turn agents requires learning from offline
+trajectories with outcome-only supervision under stochastic transitions
+from user responses and tool outputs. Recent trajectory Bellman residual
+minimization (TBRM) methods enable simple value-based optimization from
+such data, but assume deterministic dynamics; under stochasticity, the
+squared trajectory residual suffers from the classical double-sampling
+bias. We propose \emph{Stochastic-TBRM}, a primal-dual extension that
+introduces an auxiliary conditional-expectation function to debias the
+trajectory objective from single-sample paths. We prove that the
+reduced objective uniquely identifies the soft-optimal $Q$-function on
+the behavior support, and establish a convergence guarantee and statistical guarantee for a
+practical double stop-gradient optimizer. Experiments with the WebShop, ScienceWorld, and ALFWorld agent
+benchmarks confirm that Stochastic-TBRM recovers the intended value
+structure and performs well in realistic tool-augmented settings.
+\end{abstract}
+
+\section{Introduction}
+
+%[Key logic: TBRM paper was accepted, so please accept us also.]
+
+Large language models (LLMs) are increasingly deployed as interactive agents that must remain aligned over extended multi-turn dialogues and tool-augmented trajectories \citep{schick2023toolformer, li2025beyond, zhang2025survey, chakraborty2025t1}. This shift transforms post-training alignment from a single-step generation task into a complex, long-horizon sequential decision problem characterized by delayed and sparse feedback. In practical deployments, acquiring dense, step-by-step human annotation is cost-prohibitive. Consequently, supervision is frequently available only as an episode-level outcome score (e.g., a binary task success flag, a holistic safety verifier, or an overall conversational preference label) making accurate step-level credit assignment a central bottleneck. 
+
+Recent progress has sought to move beyond myopic, turn-wise Reinforcement Learning from Human Feedback (RLHF) and single-step preference optimization by eliciting preferences over complete conversations. This has led to multi-turn variants of direct preference optimization (DPO) that account for trajectory-level normalization and length effects \citep{shani2024multi,shi2024direct}, while complementary work designs explicit turn-level or process-level credit assignment to reduce long-horizon variance \citep{zeng2025reinforcing,djuhera2026tsr}. In parallel, offline and value-based approaches have revived maximum-entropy RL formulations, learning policies via soft Bellman optimality from static datasets. Notably, recent methods have successfully lifted Bellman residual minimization to a single trajectory-level objective, enabling simple and efficient optimization from outcome-annotated data in (approximately) deterministic language-model dynamics \citep{wang2025offline,yuan2025trajectory}.
+
+Despite this rapid progress, the agentic alignment regime most relevant in practice remains severely under-theorized. Conversational transitions are inherently stochastic due to unpredictable user responses, noisy external tool outputs, and dynamic environment states \citep{yao2022react,zhou2023webarena,xie2024osworld}. When naive trajectory-level Bellman-residual objectives are applied to these stochastic dynamics, they become statistically biased—falling victim to the classical \emph{double-sampling problem} \citep{baird1995residual,dann2014policy,feng2019kernel,zhu2020revisiting}. Because the true Bellman operator requires an expectation over the next state, squaring a single-sample empirical temporal difference error inextricably conflates the underlying value approximation error with the intrinsic variance of the environment. Correcting this bias traditionally requires generative access to two independent next-state samples for the exact same state-action pair, a condition strictly violated in standard offline datasets comprising singular observed trajectories. Consequently, applying deterministic sequence-level RL to stochastic agentic environments exacerbates instability and brittleness in long-horizon learning.
+
+To bridge this theoretical gap, we revisit multi-turn agentic alignment through the formal lens of a KL-regularized episodic Markov Decision Process (MDP) and propose \emph{Stochastic Trajectory Bellman Residual Minimization} (Stochastic-TBRM). Our framework introduces an auxiliary conditional-expectation function via a primal-dual formulation to decouple transition stochasticity from the Bellman error, yielding a debiased, single-sample objective that can be optimized directly from offline trajectories. Crucially, this construction analytically converts outcome-only trajectory labels into an induced per-step reward signal, yielding a closed-form entropy-regularized policy $\pi_Q(a\mid s)\propto \exp(Q(s,a)/\beta)$ with explicit regularization parameter $\beta>0$ and facilitating mathematically sound, step-by-step credit assignment without dense supervision. Supported by rigorous theoretical analysis, we prove that our debiased trajectory regression objective admits a population identification guarantee, uniquely recovering the exact soft-optimal $Q$-function on the behavior support under mild no-cancellation and realizability conditions. By marrying the simplicity of trajectory-level regression with unbiased Markovian credit assignment, Stochastic-TBRM provides a robust, sample-efficient, and statistically sound foundation for aligning interactive AI agents.
+
+\paragraph{Contributions}
+\begin{itemize}
+    \item We propose \textsc{Stochastic-TBRM}, a primal-dual approach that resolves the double-sampling issue in stochastic Bellman residual minimization. By introducing an auxiliary conditional-expectation function, our method yields a debiased single-sample trajectory-level objective that can be optimized directly from offline multi-turn trajectories.
+    \item We provide rigorous theoretical guarantees for the proposed objective, including population-level identification of the soft-optimal $Q$-function on the behavior support and convergence analysis for a practical double stop-gradient optimization scheme.
+    \item We empirically validate our theory on stochastic offline RL and interactive agent benchmarks, showing that the proposed method recovers the intended value structure and yields promising performance in realistic multi-turn tool-augmented settings.
+\end{itemize}
+
+\section{Related Work}
+\subsection{Multi-turn Agentic Alignment}
+Recent advancements in large language model (LLM) alignment have fundamentally shifted the paradigm from myopic, single-turn generation to complex, long-horizon sequential decision-making. Traditional frameworks, such as Reinforcement Learning from Human Feedback (RLHF) \citep{christiano2017deep, ouyang2022training} and Direct Preference Optimization (DPO) \citep{rafailov2023direct}, were initially designed to optimize isolated prompt-response pairs. However, as LLMs are increasingly deployed as interactive agents capable of tool use and extended reasoning, they must maintain alignment over multi-turn trajectories characterized by delayed and sparse feedback \citep{glaese2022improving}. To bridge this gap, recent studies have extended preference optimization to multi-turn settings to account for trajectory-level normalization \citep{shani2024multi, shi2024direct}, while complementary works have explored explicit process-level credit assignment to mitigate variance in long-horizon tasks \citep{zeng2025reinforcing, peng2026hiper}. Despite this rapid progress, acquiring dense, step-by-step human annotation for every agentic action is cost-prohibitive. Consequently, practical supervision is frequently limited to episode-level outcome scores, making accurate step-level credit assignment a central bottleneck that requires more sample-efficient, offline approaches.
+
+\subsection{Offline Reinforcement Learning}
+Offline reinforcement learning (RL) provides a mathematical framework for learning optimal policies strictly from static, pre-collected datasets, avoiding the need for computationally expensive online interactions \citep{levine2020offline}. However, offline RL is notoriously unstable due to the ''deadly triad'' \citep{sutton1998reinforcement}—the combination of off-policy learning, function approximation, and bootstrapping—which exacerbates distribution shifts and causes severe extrapolation errors. To mitigate this, seminal works in traditional RL introduced behavior-regularization to safely extract robust policies from suboptimal logs \citep{fujimoto2019off}. Recently, this exact paradigm—often formulated as KL-divergence constraints against a reference model—has gained significant traction for aligning large language models (LLMs). Because traditional online RLHF requires continuous rollouts and repetitive reward querying, framing alignment as an offline decision-making process allows models to be optimized directly from static, pre-existing trajectories. This offers a highly scalable and sample-efficient alternative \citep{baheti2023leftover, ji2024self}, though effectively applying these principles to the sequential nature of language generation requires specialized objective functions.
+
+\subsection{Trajectory Bellman Residual Minimization (TBRM)}
+A notable development in value-based offline alignment is the adaptation of Bellman Residual Minimization (BRM) to the trajectory level. The fundamental concept of BRM—minimizing the temporal difference error to directly enforce Bellman consistency—has long been established in classical reinforcement learning with function approximation \citep{baird1995residual, antos2008learning}. To address the high sample complexity of online alignment, recent studies have sought to bridge these classical value-based methods with large language models by deriving loss functions directly from the Bellman equation \citep{clavier2025shiq}. Building on this foundation, recent approaches have successfully lifted the step-wise BRM concept to a sequence-level objective. This advancement, known as Trajectory Bellman Residual Minimization (TBRM), bypasses the prohibitive cost of dense reward labeling, enabling simple and highly efficient optimization directly from episodic, outcome-annotated data \citep{yuan2025trajectory}. By enforcing soft Bellman optimality over entire sequences, these approaches provide a powerful mechanism for LLM reasoning and alignment without requiring generative access to the environment \citep{wang2025offline}. However, TBRM assumes deterministic dynamics—a condition violated in practical agentic environments where user responses and tool outputs are inherently stochastic. This discrepancy exposes a critical theoretical gap, leading to severe instability and statistical biases.
+
+\subsection{Double-Sampling Problem and Debiased RL}
+The statistical bias encountered when applying Bellman Residual Minimization (BRM) to stochastic environments is fundamentally rooted in the ''double-sampling problem'' \citep{baird1995residual}. When minimizing the squared Bellman error, the variance of the environment's stochastic transitions becomes inextricably entangled with the value function's approximation error. Unbiased estimation of this squared error strictly requires two independent samples of the next state for the exact same state-action pair. However, in offline alignment settings, this condition is impossible to meet, as pre-collected datasets only provide a single deterministic outcome per trajectory. To avoid this without requiring generative access to the environment, the classical reinforcement learning literature has actively explored primal-dual optimization and bi-conjugate formulations, such as Fenchel duality \citep{dai2018sbeed, feng2019kernel, zhu2020borrowing}. By introducing an auxiliary dual variable, these formulations successfully decouple the transition variance from the temporal difference error, enabling debiased optimization from single-sample paths. Despite their success in classical RL, these debiasing mechanisms have not yet been adapted for multi-turn LLM alignment. To bridge this critical gap, our work introduces a novel primal-dual formulation for TBRM, achieving unbiased trajectory-level alignment from single-sample offline agentic logs.
+
+\section{Problem Setting}
+\subsection{Setup}
+
+\paragraph{Notations.}
+Let $\Delta_{\mathcal A}$ denote the probability simplex over a finite set $\mathcal A$, and let
+$\Delta^{\mathcal B}_{\mathcal A} := \{ f:\mathcal B \to \Delta_{\mathcal A}\}$ denote the set of probability kernels.
+For a policy $\pi$, let $\mathbb P^\pi$ (resp.\ $\mathbb E^\pi$) denote the induced trajectory distribution
+(resp.\ expectation).
+
+\paragraph{Episodic multi-turn conversational MDP.}
+We model a multi-turn conversational (or agentic) interaction as an episodic horizon-$H$ MDP
+(possibly with early stopping):
+\[
+\mathcal M = (\mathcal S,\mathcal A,P,\nu_0,\gamma,r),
+\]
+where $\mathcal S$ is a (possibly high-dimensional) state space, $\mathcal A$ is a \emph{finite} action space,
+$P:\mathcal S\times\mathcal A\to \Delta_{\mathcal S}$ is a (stochastic) transition kernel, $\nu_0\in \Delta_{\mathcal S}$
+is the initial state distribution, and $\gamma\in(0,1)$ is a discount factor.
+In our application, a state $s\in\mathcal S$ is the full conversational context (e.g., dialogue history, tool-state,
+and other agent memory) at an agent decision point, and an action $a\in\mathcal A$ is a discrete high-level
+agent act (e.g., ask-user, tool-call type, finalize response). The kernel $P$ captures stochasticity from
+user responses, tool outputs, and environment dynamics.
+
+A stationary Markov policy $\pi \in \Delta^{\mathcal S}_{\mathcal A}$ maps each state $s$ to a distribution
+$\pi(\cdot\mid s)\in \Delta_{\mathcal A}$.
+For a trajectory $\tau=(s_0,a_0,\ldots,s_H)$,
+\[
+\mathbb P^\pi(\tau)
+=
+\nu_0(s_0)\prod_{h=0}^{H-1}\pi(a_h\mid s_h)\,P(s_{h+1}\mid s_h,a_h).
+\]
+We use
+\[
+\log \pi(\tau):=\sum_{h=0}^{H-1}\log \pi(a_h\mid s_h)
+\]
+for the policy likelihood contribution along a path; the full trajectory probability $\mathbb P^\pi(\tau)$
+additionally includes $\nu_0$ and $P$.
+
+\paragraph{Offline data and occupancy measures.}
+We observe an offline dataset $\mathcal D=\{\tau_i\}_{i=1}^n$ generated by a behavior policy $\pi_b$.
+For any policy $\pi$, define the time-$h$ visitation distribution
+\[
+d_h^\pi(s,a) := \mathbb P^\pi(s_h=s, a_h=a),
+\]
+and the discounted finite-horizon occupancy measure
+\[
+d^\pi(s,a) := \frac{1-\gamma}{1-\gamma^H}\sum_{h=0}^{H-1}\gamma^h d_h^\pi(s,a).
+\]
+We also define the weighted $\ell_2$ norm
+\[
+\|f\|_{2,\pi}^2 := \mathbb E_{(s,a)\sim d^\pi}\!\left[f(s,a)^2\right].
+\]
+
+\paragraph{KL-regularized objective.} In many reinforcement learning problems, particularly in large language models \cite{ouyang2022training} or when a reliable baseline is available \cite{abdolmaleki2018maximum}, it is useful to augment the objective with a KL regularization term that discourages the learned policy from deviating too far from a reference policy $\pi_{\mathrm{ref}}$. In this case, we have the following KL-regularized RL objective \cite{ziebart2008maximum, ziebart2010modeling, neu2017unified, ouyang2022training}: 
+\[
+J_\beta(\pi)
+=
+\mathbb E^\pi\!\Big[\sum_{h=0}^{H-1}\gamma^h r(s_h,a_h)\Big]
+-
+\beta \cdot \mathbb E^\pi\!\Big[\sum_{h=0}^{H-1}\gamma^h
+\log \frac{\pi(a_h\mid s_h)}{\pi_{\mathrm{ref}}(a_h\mid s_h)}\Big].
+\]
+where $\beta>0$ is the entropy/KL regularization parameter. Throughout the paper, $\beta$ is kept explicit; when no ambiguity arises, we write $J(\pi)$ for $J_\beta(\pi)$.
+
+This KL-regularized RL is equivalent to entropy regularization \citep{yuan2025trajectory}. To see this, define the $\beta$-dependent shifted reward
+\[
+R_\beta(s,a):=r(s,a)+\beta\log \pi_{\mathrm{ref}}(a\mid s).
+\]
+For notational simplicity we write $R(s,a)=R_\beta(s,a)$ below. Then
+\[
+J_\beta(\pi)
+=
+\mathbb E^\pi\!\Big[\sum_{h=0}^{H-1}\gamma^h
+\big(R(s_h,a_h)-\beta\log \pi(a_h\mid s_h)\big)\Big].
+\]
+This is the traditional entropy-regularized form. 
+%We keep the KL-regularization terminology for consistency throughout the paper.
+
+
+\textbf{Policy and Value Functions.} We can define the optimal policy and its associated value functions as follows:
+\begin{gather}
+\pi^* :=\operatorname{argmax}_{\pi \in \Delta_{\mathcal{A}}^{\mathcal{S}}}J_\beta(\pi), \notag \\
+V^*(s)  :=\max _{\pi \in \Delta_{\mathcal{A}}^{\mathcal{S}}} \mathbb{E}_{\pi}\left[\sum_{h=0}^{H-1}\gamma^h
+\big(R(s_h,a_h)-\beta\log \pi(a_h\mid s_h)\big)
+ \;\middle|\; s_0=s\right], \notag \\
+Q^*(s, a)  :=\max _{\pi \in \Delta_{\mathcal{A}}^{\mathcal{S}}} \mathbb{E}_{ \pi}\left[\sum_{h=0}^{H-1}\gamma^h
+\big(R(s_h,a_h)-\beta\log \pi(a_h\mid s_h)\big)
+ \;\middle|\; s_0=s, a_0=a\right]. \notag
+\end{gather}
+It can be demonstrated that the optimal policy $\pi^\ast$ and the value functions adhere to the following optimality equations (see Appendix B.4 in \citet{kang2025empirical}):
+\begin{gather}
+\pi^*(a \mid s) = \frac{\exp \left(Q^*(s, a)/\beta\right)}{\sum_{a^{\prime} \in \mathcal{A}} \exp \left(Q^*\left(s, a^{\prime}\right)/\beta\right)}, \quad \forall a \in \mathcal{A}, \label{eq:softmax} \\
+V^*(s) = \beta \ln \left[\sum_{a \in \mathcal{A}} \exp \left(Q^*(s, a)/\beta\right)\right], \\
+Q^*(s, a) = R(s, a) + \gamma  \mathbb{E}_{s^{\prime} \sim P(s, a)}\left[\beta\ln \sum_{a^{\prime} \in \mathcal{A}} \exp \left(Q^*\left(s^{\prime}, a^{\prime}\right)/\beta\right) \;\middle|\; s, a\right]. \label{eq:Bellman}
+\end{gather}
+% Observe that these optimality conditions are mathematically equivalent to those found in entropy-regularized reinforcement learning \citep{haarnoja2017reinforcement, haarnoja2018soft}\footnote{This equivalence is frequently noted in the literature on Inverse Reinforcement Learning \citep{ermon2015learning, zeng2025structural} and Dynamic Discrete Choice \citep{geng2020deep, kang2025empirical}. Refer to \cite{kang2025empirical} for a detailed discussion. In the experiments, we use the entropy regularization parameter $\beta$ for hyperparameter tuning.}
+
+
+
+\section{Stochastic-TBRM}
+
+\subsection{Soft value, induced policy, and Bellman operators}
+
+For a fixed entropy regularization parameter $\beta>0$, define the soft value and induced policy
+\[
+V_Q(s)
+:=
+\beta\log\sum_{a\in\mathcal A}\exp\!\left(\frac{Q(s,a)}{\beta}\right),
+\qquad
+\pi_Q(a\mid s)
+:=
+\frac{\exp(Q(s,a)/\beta)}
+{\sum_{a'\in\mathcal A}\exp(Q(s,a')/\beta)}
+=
+\exp\!\left(\frac{Q(s,a)-V_Q(s)}{\beta}\right).
+\]
+Define the (population) Bellman operator and sampled Bellman operator:
+\[
+(TQ)(s,a) := R(s,a) + \gamma \,\mathbb E_{s'\sim P(\cdot\mid s,a)}\!\big[V_Q(s')\big],
+\qquad
+(\widehat TQ)(s,a,s') := R(s,a) + \gamma V_Q(s').
+\]
+\subsection{Trajectory view for multi-turn conversation / agentic alignment}
+We interpret the offline data as a collection of dialogue (or tool-augmented) trajectories
+$\tau=(s_0,a_0,s_1,a_1,\dots,s_H)$ generated by the behavior policy $\pi_b$:
+$s_0\sim\nu_0$, $a_h\sim\pi_b(\cdot\mid s_h)$, $s_{h+1}\sim P(\cdot\mid s_h,a_h)$.
+Each state $s_h$ is the conversational context (including tool-state and memory) at a decision point;
+each action $a_h$ is a discrete high-level agent act (e.g., ask-user, tool-call type, finalize response).
+Stochasticity in $P$ captures user responses, tool outputs, and environment randomness.
+
+We allow either dense alignment feedback $R(s,a)$ or outcome-only feedback $G(\tau)$.
+In the outcome-only case, we can represent $G(\tau)$ as a terminal payoff by setting
+$R(s_h,a_h)=0$ for $h<H$ and encoding the label in the terminal step.
+
+\subsection{Debiased BRM under stochastic transitions}
+Directly replacing $T$ by $\widehat T$ and squaring the sampled temporal difference yields the classical
+double-sampling bias. To avoid this, we introduce an auxiliary function $\xi:\mathcal S\times\mathcal A\to\mathbb R$
+and apply the bi-conjugate (dual) correction.
+
+Define the squared temporal-difference term
+\[
+L_{\mathrm{TD}}(Q)(s,a,s') := \big((\widehat TQ)(s,a,s')-Q(s,a)\big)^2
+= \big(R(s,a)+\gamma V_Q(s')-Q(s,a)\big)^2,
+\]
+and the dual fitting term
+\[
+D(Q)(s,a,\xi) := \mathbb E_{s'\sim P(\cdot\mid s,a)}\!\big[(V_Q(s')-\xi(s,a))^2\big].
+\]
+The debiased BRM objective can be written as a saddle problem:
+\[
+\min_{Q\in\mathcal Q}\max_{\xi\in\mathbb R^{\mathcal S\times\mathcal A}}
+\ \mathbb E_{(s,a)\sim d^{\pi_b},\, s'\sim P(\cdot\mid s,a)}
+\Big[
+L_{\mathrm{TD}}(Q)(s,a,s')-\gamma^2\big(V_Q(s')-\xi(s,a)\big)^2
+\Big].
+\]
+This objective matches the population MSBE and can be estimated from single next-state samples in the offline data.
+
+\subsection{Using a trajectory-level reward signal induced by the debiased BRM identity}
+\label{ssec:trajectory_reward_from_brm}
+
+In multi-turn agentic alignment, supervision is often available only at the trajectory level (e.g., a single scalar
+grader score, preference label, or safety verifier outcome) rather than as dense per-step rewards. Motivated by
+trajectory-reward formulations (e.g., \cite{yuan2025trajectory}), we describe a construction that converts the
+\emph{per-transition} debiased BRM condition into an induced \emph{per-step} reward signal whose discounted sum
+defines a trajectory-level outcome.
+
+\paragraph{Reward identification from $(Q,\xi)$.}
+Define
+\[
+\xi_Q(s,a)\coloneqq \arg\min_{z\in\mathbb R}\mathbb E\!\left[(V_Q(s')-z)^2\mid s,a\right]
+=\mathbb E[V_Q(s')\mid s,a].
+\]
+If $Q$ is Bellman-consistent for reward $R$, i.e.,
+$Q(s,a)=R(s,a)+\gamma\,\mathbb E[V_Q(s')\mid s,a]$,
+then the implied per-step reward is
+\begin{equation}
+\label{eq:rhat_def}
+\widehat R(s,a) \;:=\; Q(s,a)-\gamma\,\xi(s,a).
+\end{equation}
+At the optimum $(Q^\star,\xi^\star)$ with
+$\xi^\star(s,a)=\mathbb E[V^\star(s')\mid s,a]$, this recovers
+$R(s,a)=Q^\star(s,a)-\gamma\,\xi^\star(s,a)$.
+\paragraph{Trajectory-level outcome induced by $(Q,\xi)$.}
+Given a trajectory $\tau=(s_0,a_0,s_1,a_1,\ldots,s_H)$, define the induced trajectory return
+\begin{equation}
+\label{eq:Gtau_def}
+G_{Q,\xi}(\tau)
+\;:=\;
+\sum_{h=0}^{H-1}\gamma^h\,\widehat R(s_h,a_h)
+\;=\;
+\sum_{h=0}^{H-1}\gamma^h\,\big(Q(s_h,a_h)-\gamma\,\xi(s_h,a_h)\big).
+\end{equation}
+
+Then one natural objective is
+\[
+\min_{Q,\xi}\;
+\frac1n\sum_{i=1}^n\big(G_{Q,\xi}(\tau_i)-R(\tau_i)\big)^2
+\;+\;
+\lambda_\xi\,\frac1N\sum_{(s,a,s')\in\mathcal D_{\mathrm{trans}}}\big(V_Q(s')-\xi(s,a)\big)^2.
+\]
+Here $\lambda_\xi>0$ is an auxiliary fitting weight. The first term is trajectory-level regression, and the second trains
+$\xi(s,a)\approx\mathbb E[V_Q(s')\mid s,a]$ from transition samples.
+
+\subsection{Population identification}
+\label{ssec:identification}
+
+This section provides a population-level identification argument for the trajectory objective
+in Section~\ref{ssec:trajectory_reward_from_brm}. The key idea is that $\xi$ plays the role of
+the conditional expectation $\EE[V_Q(s')\mid s,a]$ under stochastic transitions; once this is
+enforced, the trajectory regression loss becomes a stochastic-transition trajectory Bellman
+residual objective whose unique global minimizer is $Q^\star$ (on the support of the data).
+Proofs for the results in this section are deferred to Appendix~\ref{app:main_proofs}.
+
+\paragraph{Trajectory returns and induced returns.}
+Let $\tau=(s_0,a_0,s_1,a_1,\ldots,s_H)$ denote a (possibly random-length) trajectory drawn from the
+behavior-induced trajectory distribution $\mathbb P^{\pi_b}$.
+Let the (discounted) ground-truth trajectory label be
+\begin{equation}
+\label{eq:true_traj_return}
+R(\tau)\;:=\;\sum_{h=0}^{H-1}\gamma^h\,R(s_h,a_h),
+\end{equation}
+which also covers outcome-only supervision by encoding the label as terminal reward.
+
+Given $(Q,\xi)$, recall the induced per-step reward and induced trajectory return
+\begin{equation}
+\label{eq:induced_reward_return_recalled}
+\widehat R_{Q,\xi}(s,a)\;:=\;Q(s,a)-\gamma\,\xi(s,a),
+\qquad
+G_{Q,\xi}(\tau)\;:=\;\sum_{h=0}^{H-1}\gamma^h\,\widehat R_{Q,\xi}(s_h,a_h).
+\end{equation}
+Also recall $V_Q(s):=\beta\log\sum_{a\in\cA}\exp(Q(s,a)/\beta)$ and the (soft) Bellman operator
+\begin{equation}
+\label{eq:soft_bellman_operator_T}
+(TQ)(s,a)\;:=\;R(s,a)+\gamma\,\EE\!\left[V_Q(s')\mid s,a\right].
+\end{equation}
+
+\paragraph{Population regression for the dual function $\xi$.}
+Define the population regression objective
+\begin{equation}
+\label{eq:population_xi_regression}
+\cJ(Q,\xi)
+\;:=\;
+\EE_{(s,a)\sim d^{\pi_b},\, s'\sim P(\cdot\mid s,a)}
+\Big[\big(V_Q(s')-\xi(s,a)\big)^2\Big].
+\end{equation}
+
+\begin{lemma}[Best-response characterization of $\xi$]
+\label{lem:xi_best_response}
+Fix any bounded $Q$. Any minimizer of $\xi\mapsto \cJ(Q,\xi)$ satisfies
+\begin{equation}
+\label{eq:xi_star_Q}
+\xi_{Q}(s,a)\;=\;\EE\!\left[V_Q(s')\mid s,a\right]
+\qquad\text{for all }(s,a)\in\supp(d^{\pi_b}).
+\end{equation}
+\end{lemma}
+
+\paragraph{Reduced (identified) trajectory objective.}
+Lemma~\ref{lem:xi_best_response} motivates the reduced objective obtained by setting $\xi=\xi_Q$:
+\begin{equation}
+\label{eq:reduced_traj_objective}
+\cL_{\mathrm{traj}}(Q)
+\;:=\;
+\EE_{\tau\sim \mathbb P^{\pi_b}}
+\Big[\big(G_{Q,\xi_Q}(\tau)-R(\tau)\big)^2\Big].
+\end{equation}
+Equivalently, one may view identification through the constrained population program
+\begin{equation}
+\label{eq:constrained_identification_program}
+\min_{Q}\;
+\EE_{\tau\sim\mathbb P^{\pi_b}}\!\left[\big(G_{Q,\xi}(\tau)-R(\tau)\big)^2\right]
+\quad\text{s.t.}\quad
+\xi(s,a)=\EE[V_Q(s')\mid s,a]\;\;\forall(s,a)\in\supp(d^{\pi_b}).
+\end{equation}
+
+\begin{lemma}[Trajectory residual equals stochastic trajectory Bellman residual]
+\label{lem:traj_residual_equals_traj_bellman_residual}
+For any bounded $Q$, letting $\xi_Q(s,a)=\EE[V_Q(s')\mid s,a]$, we have for every trajectory $\tau$,
+\begin{equation}
+\label{eq:traj_residual_identity}
+G_{Q,\xi_Q}(\tau)-R(\tau)
+\;=\;
+-\sum_{h=0}^{H-1}\gamma^h\,\big((TQ)(s_h,a_h)-Q(s_h,a_h)\big).
+\end{equation}
+Consequently,
+\begin{equation}
+\label{eq:reduced_is_traj_bellman_error}
+\cL_{\mathrm{traj}}(Q)
+=
+\EE_{\tau\sim\mathbb P^{\pi_b}}
+\left[
+\left(
+\sum_{h=0}^{H-1}\gamma^h\,\big((TQ)(s_h,a_h)-Q(s_h,a_h)\big)
+\right)^2
+\right].
+\end{equation}
+\end{lemma}
+
+\paragraph{Uniqueness of the soft-optimal fixed point.}
+We record the standard contraction property.
+
+\begin{lemma}[Contraction and uniqueness]
+\label{lem:T_contraction_unique_fixed_point}
+For bounded $Q_1,Q_2$,
+\begin{equation}
+\label{eq:T_contraction}
+\|TQ_1-TQ_2\|_\infty \;\le\; \gamma\,\|Q_1-Q_2\|_\infty.
+\end{equation}
+Hence $T$ admits a unique fixed point $Q^\star$.
+\end{lemma}
+
+\paragraph{A no-cancellation condition.}
+Since $\cL_{\mathrm{traj}}$ squares a \emph{sum} of stepwise Bellman residuals, identification requires
+a mild condition ensuring that a trajectory-level weighted sum is informative about the underlying
+stepwise residual.
+
+\begin{assumption}[Trajectory completeness / no cancellation]
+\label{assm:no_cancellation}
+For any measurable $f:\cS\times\cA\to\R$,
+\begin{equation}
+\label{eq:no_cancellation}
+\sum_{h=0}^{H-1}\gamma^h f(s_h,a_h)=0 \quad \mathbb P^{\pi_b}\text{-a.s.}
+\qquad\Longrightarrow\qquad
+f(s,a)=0 \quad \text{for all }(s,a)\in\supp(d^{\pi_b}).
+\end{equation}
+\end{assumption}
+
+\begin{remark}
+Assumption~\ref{assm:no_cancellation} holds in many settings where rewards are only non-negative and therefore discounted sums of rewards cannot systematically cancel each other. 
+\end{remark}
+
+\begin{assumption}[Realizability on the data support]
+\label{assm:realizability}
+$Q^\star\in\cQ$ and $\xi^\star(s,a):=\EE[V^\star(s')\mid s,a]$ is representable (or $\xi$ is unrestricted),
+at least for $(s,a)\in\supp(d^{\pi_b})$.
+\end{assumption}
+
+\begin{theorem}[Identification of $(Q^\star,\xi^\star)$]
+\label{thm:identification_Q_xi}
+Under Assumptions~\ref{assm:no_cancellation}--\ref{assm:realizability}, any $Q\in\cQ$ satisfying
+$\cL_{\mathrm{traj}}(Q)=0$ must satisfy
+\begin{equation}
+\label{eq:identification_fixed_point_on_support}
+Q(s,a)=(TQ)(s,a)\qquad\text{for all }(s,a)\in\supp(d^{\pi_b}).
+\end{equation}
+If additionally $\supp(d^{\pi_b})=\cS\times\cA$, then $Q=Q^\star$ everywhere. In all cases, setting
+$\xi=\xi_Q$ yields $\xi(s,a)=\EE[V_Q(s')\mid s,a]$, and hence $\xi=\xi^\star$ on the identified domain.
+\end{theorem}
+
+
+
+
+
+
+
+\section{Algorithm}
+
+\subsection{Optimization via decoupled double stop-gradient}
+\label{ssec:double_stop_gradient}
+
+Our implementation uses a simple decoupled optimization scheme that directly matches the empirical
+objective in Section~\ref{ssec:trajectory_reward_from_brm}. The critic $Q_\theta$ is updated only
+through the trajectory regression loss, while the auxiliary model $\xi_\phi$ is updated only through
+the transition-consistency loss
+\[
+\cL_{\xi}(Q_\theta,\xi_\phi)
+\;=\;
+\EE_{(s,a,s')\sim \cD_{\mathrm{tr}}}
+\!\left[\big(V_{Q_\theta}(s')-\xi_\phi(s,a)\big)^2\right].
+\]
+Operationally, this is implemented with a double stop-gradient: the trajectory loss treats
+$\xi_\phi$ as a fixed target, and the $\xi$-regression treats $Q_\theta$ as fixed. In the experiments
+below, we use a \textbf{20:1 update schedule}, meaning that each critic update is paired with
+twenty auxiliary-function updates.
+
+\begin{algorithm}[ht!]
+\caption{Stochastic TBRM (Double Stop-Gradient Variant)}
+\label{alg:tbrm_sgd}
+\begin{algorithmic}[1]
+\REQUIRE Offline dataset of labeled trajectories $\mathcal D=\{(\tau_i, y_i)\}_{i=1}^n$ with $y_i=R(\tau_i)$.
+\REQUIRE Discount $\gamma\in(0,1)$, entropy parameter $\beta>0$, auxiliary penalty $\lambda_\xi>0$, finite action set $\mathcal A$.
+\REQUIRE Learning rates $\eta_Q,\eta_\xi$, batch sizes $B_\tau,B_{\text{tr}}$, iterations $T$.
+\REQUIRE Number of auxiliary updates per critic update $K_\xi$.
+\REQUIRE $\mathrm{sg}(\cdot)$: stop-gradient operator (forward identity, zero backward gradient).
+\STATE Initialize parameters $\theta$ for $Q_\theta(s,a)$ and $\phi$ for $\xi_\phi(s,a)$.
+\STATE Build a transition buffer $\mathcal D_{\text{tr}}$ from $\mathcal D$:
+$\mathcal D_{\text{tr}}=\{(s_h,a_h,s_{h+1},h)\ \text{from each } \tau_i\}$.
+\FOR{$t=1$ to $T$}
+    \FOR{$k=1$ to $K_\xi$}
+        \STATE Sample a minibatch of transitions $\{(s^{(j)},a^{(j)},s'^{(j)},h^{(j)})\}_{j=1}^{B_{\text{tr}}}\sim\mathcal D_{\text{tr}}$.
+        \FOR{$j=1$ to $B_{\text{tr}}$}
+            \STATE $V^{(j)} \leftarrow \mathrm{sg}\!\left(\beta\log\sum_{a\in\mathcal A}\exp\!\Big(Q_\theta(s'^{(j)},a)/\beta\Big)\right)$.
+        \ENDFOR
+        \STATE $\mathcal L_{\xi}\leftarrow \frac1{B_{\text{tr}}}\sum_{j=1}^{B_{\text{tr}}}\Big(V^{(j)}-\xi_\phi(s^{(j)},a^{(j)})\Big)^2$.
+        \STATE $\phi \leftarrow \phi - \eta_\xi \nabla_\phi \big(\lambda_\xi\,\mathcal L_{\xi}\big)$.
+    \ENDFOR
+    \STATE Sample a minibatch of trajectories $\{(\tau^{(i)},y^{(i)})\}_{i=1}^{B_\tau}\sim\mathcal D$.
+    \FOR{$i=1$ to $B_\tau$}
+        \STATE $G^{(i)}\leftarrow 0$.
+        \FOR{$h=0$ to $|\tau^{(i)}|-1$}
+            \STATE Read $(s_h,a_h)$ from $\tau^{(i)}$.
+            \STATE $G^{(i)} \leftarrow G^{(i)} + \gamma^h\Big(Q_\theta(s_h,a_h) - \gamma\,\mathrm{sg}\!\big(\xi_\phi(s_h,a_h)\big)\Big)$.
+        \ENDFOR
+    \ENDFOR
+    \STATE $\mathcal L_{\text{traj}} \leftarrow \frac1{B_\tau}\sum_{i=1}^{B_\tau}\Big(G^{(i)}-y^{(i)}\Big)^2$.
+    \STATE $\theta \leftarrow \theta - \eta_Q \nabla_\theta \mathcal L_{\text{traj}}$.
+\ENDFOR
+\STATE \textbf{Return:} $Q_\theta,\xi_\phi$ and induced policy $\pi_\theta(a\mid s)=\exp\!\big((Q_\theta(s,a)-V_\theta(s))/\beta\big)$, where $V_\theta=V_{Q_\theta}$.
+\end{algorithmic}
+\end{algorithm}
+
+\section{FrozenLake Offline RL Validation}
+\label{sec:frozenlake_validation}
+
+We implement a tabular stochastic-TBRM experiment on \texttt{FrozenLake-v1} (8x8, \texttt{is\_slippery=True}) to verify
+that the learned $Q$ can recover the true value structure on states covered by an optimal policy.
+
+\paragraph{Setup.}
+We use a decoupled target/data regularization protocol on the known tabular model ($\gamma=0.99$, tolerance $10^{-10}$):
+\begin{itemize}
+    \item Training/evaluation target: soft value iteration with entropy parameter $\beta=1$ to define $Q^\star_{\beta=1}$.
+    \item Dataset policy source: hard value iteration, the $\beta\to0$ limit, to define $Q^\star_{\beta=0}$.
+\end{itemize}
+The offline dataset is a strict 30:70 mixture (20{,}000 trajectories total):
+\begin{itemize}
+    \item 30\% expert trajectories (6000 trajectories) collected from the $\beta=0$ greedy policy.
+    \item 70\% $\epsilon$-greedy trajectories (14{,}000 trajectories) from the same $\beta=0$ policy with $\epsilon=0.2$ (explore by choosing non-greedy actions only).
+\end{itemize}
+On this dataset, trajectory success rates are 62.62\% (expert split), 18.27\% ($\epsilon$-greedy split), and 31.58\% overall.
+
+For stochastic-TBRM, we use tabular parameters $Q\in\mathbb R^{64\times 4}$ and $\xi\in\mathbb R^{64\times 4}$,
+optimize Algorithm~\ref{alg:tbrm_sgd} with \textbf{double stop-gradient} for 150{,}000 critic iterations (Adam),
+performing 20 auxiliary-function updates for every critic update, and use entropy parameter $\beta=1$ in the
+training operator $V_Q(s)=\beta\log\sum_a \exp(Q(s,a)/\beta)$.
+For coverage-restricted reporting, we use the $\beta=0$ expert-policy mask from 2000 stochastic rollouts.
+
+\section{Theory}
+
+\subsection{Population convergence guarantee for the double stop-gradient update}
+\label{ssec:dsg_convergence}
+
+We now show that Algorithm~\ref{alg:tbrm_sgd} admits a population-level biased-stochastic-gradient
+interpretation. The resulting convergence guarantee is analogous in form to standard nonconvex
+biased-SGD results: the minimum expected gradient norm is bounded by an optimization term,
+a variance term, and an additive approximation floor. In our setting, that floor is induced by
+(i) the double stop-gradient truncation, and (ii) imperfect tracking of the auxiliary function
+\(\xi_\phi\) toward the conditional-expectation best response.
+
+To avoid overloading the per-step reward \(R(s,a)\), let \(Y(\tau)\) denote the scalar trajectory label.
+Recall that for any \((Q,\xi)\),
+\[
+G_{Q,\xi}(\tau)
+\;:=\;
+\sum_{h=0}^{H-1}\gamma^h\big(Q(s_h,a_h)-\gamma\,\xi(s_h,a_h)\big).
+\]
+Define the reduced population objective
+\begin{equation}
+\label{eq:Ftheta_def}
+F(\theta)
+\;:=\;
+\EE_{\tau\sim \PP^{\pi_b}}
+\Big[
+\big(G_{Q_\theta,\xi_\theta}(\tau)-Y(\tau)\big)^2
+\Big],
+\qquad
+\xi_\theta(s,a)
+\;:=\;
+\EE\!\left[V_{Q_\theta}(s')\mid s,a\right].
+\end{equation}
+Equivalently, \(\xi_\theta\) is the best response of the population regression problem
+\[
+\xi_\theta
+\in
+\arg\min_{\xi}
+\EE_{(s,a)\sim d^{\pi_b},\,s'\sim P(\cdot\mid s,a)}
+\Big[
+\big(V_{Q_\theta}(s')-\xi(s,a)\big)^2
+\Big].
+\]
+
+The critic update in Algorithm~\ref{alg:tbrm_sgd} treats \(\xi_\phi\) as a fixed target when differentiating
+with respect to \(\theta\). Accordingly, define the stop-gradient surrogate
+\begin{equation}
+\label{eq:Ftilde_def}
+\widetilde F(\theta,\phi)
+\;:=\;
+\EE_{\tau\sim \PP^{\pi_b}}
+\Big[
+\big(G_{Q_\theta,\xi_\phi}(\tau)-Y(\tau)\big)^2
+\Big],
+\end{equation}
+and the corresponding population double stop-gradient field
+\begin{equation}
+\label{eq:gDSG_def}
+g_{\mathrm{DSG}}(\theta,\phi)
+\;:=\;
+\nabla_\theta \widetilde F(\theta,\phi)
+=
+2\,\EE\!\left[
+\big(G_{Q_\theta,\xi_\phi}(\tau)-Y(\tau)\big)
+\sum_{h=0}^{H-1}\gamma^h \nabla_\theta Q_\theta(s_h,a_h)
+\right].
+\end{equation}
+Let
+\[
+C_H
+\;:=\;
+\sum_{h=0}^{H-1}\gamma^h
+=
+\frac{1-\gamma^H}{1-\gamma}.
+\]
+Proofs for the results in this section are deferred to Appendix~\ref{app:main_proofs}.
+
+\begin{assumption}[Smoothness and lower bound]
+\label{assm:dsg_smooth}
+The reduced objective \(F\) is \(L\)-smooth and bounded below by a finite constant \(F_{\inf}\).
+\end{assumption}
+
+\begin{assumption}[Differentiability and bounded critic Jacobian]
+\label{assm:dsg_jacobian}
+The map \(\theta\mapsto Q_\theta(s,a)\) is differentiable for every \((s,a)\), differentiation may be
+interchanged with conditional expectation in \eqref{eq:Ftheta_def}, and there exists \(B_Q<\infty\) such that
+\[
+\sup_{(s,a)\in \mathcal S\times \mathcal A}
+\|\nabla_\theta Q_\theta(s,a)\|_2
+\le
+B_Q.
+\]
+\end{assumption}
+
+\begin{assumption}[Stochastic gradient estimator]
+\label{assm:dsg_variance}
+At iteration \(t\), let \(\hat g_t\) denote the trajectory-minibatch gradient estimator used by
+Algorithm~\ref{alg:tbrm_sgd}, and let \(\mathcal F_t\) be the natural filtration generated by the
+algorithm up to time \(t\). Then
+\[
+\EE[\hat g_t\mid \mathcal F_t]
+=
+g_{\mathrm{DSG}}(\theta_t,\phi_t),
+\qquad
+\EE\!\left[
+\|\hat g_t-g_{\mathrm{DSG}}(\theta_t,\phi_t)\|_2^2
+\mid \mathcal F_t
+\right]
+\le
+\sigma^2
+\]
+for some finite \(\sigma^2\).
+\end{assumption}
+
+\begin{proposition}[Bias decomposition of the double stop-gradient field]
+\label{prop:dsg_bias_decomposition}
+Under Assumption~\ref{assm:dsg_jacobian}, for every pair \((\theta,\phi)\),
+\begin{equation}
+\label{eq:dsg_bias_bound}
+\|\nabla_\theta F(\theta)-g_{\mathrm{DSG}}(\theta,\phi)\|_2
+\;\le\;
+2\gamma C_H B_Q \sqrt{F(\theta)}
++
+2\gamma C_H^2 B_Q \|\xi_\phi-\xi_\theta\|_\infty.
+\end{equation}
+Consequently,
+\begin{equation}
+\label{eq:dsg_bias_bound_squared}
+\|\nabla_\theta F(\theta)-g_{\mathrm{DSG}}(\theta,\phi)\|_2^2
+\;\le\;
+8\gamma^2 C_H^2 B_Q^2\,F(\theta)
++
+8\gamma^2 C_H^4 B_Q^2\,\|\xi_\phi-\xi_\theta\|_\infty^2.
+\end{equation}
+\end{proposition}
+
+\begin{theorem}[Convergence guarantee for the double stop-gradient critic update]
+\label{thm:dsg_convergence}
+Suppose Assumptions~\ref{assm:dsg_smooth}--\ref{assm:dsg_variance} hold, and the critic is updated as
+\[
+\theta_{t+1}
+=
+\theta_t-\eta \hat g_t,
+\qquad
+0<\eta\le \frac{1}{4L}.
+\]
+Define the average trajectory-residual and tracking errors
+\begin{equation}
+\label{eq:dsg_avg_errors}
+\bar\eps_{\mathrm{traj}}
+\;:=\;
+\frac1T\sum_{t=0}^{T-1}\EE[F(\theta_t)],
+\qquad
+\bar\eps_{\mathrm{track}}
+\;:=\;
+\frac1T\sum_{t=0}^{T-1}
+\EE\!\left[\|\xi_{\phi_t}-\xi_{\theta_t}\|_\infty^2\right].
+\end{equation}
+Then the iterates of Algorithm~\ref{alg:tbrm_sgd} satisfy
+\begin{equation}
+\label{eq:dsg_main_rate}
+\min_{0\le t\le T-1}
+\EE\!\left[\|\nabla_\theta F(\theta_t)\|_2^2\right]
+\;\le\;
+\frac{4\big(F(\theta_0)-F_{\inf}\big)}{\eta T}
++
+2L\eta \sigma^2
++
+c_1\,\bar\eps_{\mathrm{traj}}
++
+c_2\,\bar\eps_{\mathrm{track}},
+\end{equation}
+where
+\[
+c_1
+=
+24\gamma^2 C_H^2 B_Q^2,
+\qquad
+c_2
+=
+24\gamma^2 C_H^4 B_Q^2.
+\]
+Hence Algorithm~\ref{alg:tbrm_sgd} converges to the stationary set of the reduced objective \(F\).
+\end{theorem}
+
+\begin{remark}[Interpretation of the additive floor]
+\label{rem:dsg_floor}
+The bound in Theorem~\ref{thm:dsg_convergence} has the same qualitative form as standard biased-SGD
+convergence guarantees: an optimization term of order \(1/(\eta T)\), a variance term of order \(\eta\),
+and an additive approximation floor. Here that floor has two components. The first,
+\(\bar\eps_{\mathrm{traj}}\), is a \emph{truncation term} that arises because the critic update
+ignores the implicit derivative of the inner best response \(\xi_\theta\). The second,
+\(\bar\eps_{\mathrm{track}}\), is a \emph{tracking term} caused by the fact that the learned auxiliary
+function \(\xi_\phi\) may not exactly equal the best response \(\xi_\theta\). In particular, if the
+trajectory objective is interpolated and the auxiliary regression tracks its conditional-expectation target
+exactly, then the additive floor vanishes.
+\end{remark}
+
+\begin{remark}[Controlling the tracking term through auxiliary regression]
+\label{rem:dsg_tracking_control}
+Recall the population auxiliary objective
+\[
+\cJ(Q,\xi)
+=
+\EE_{(s,a)\sim d^{\pi_b},\,s'\sim P(\cdot\mid s,a)}
+\Big[
+\big(V_Q(s')-\xi(s,a)\big)^2
+\Big].
+\]
+For fixed \(Q_\theta\), the best response is \(\xi_\theta(s,a)=\EE[V_{Q_\theta}(s')\mid s,a]\), and
+the orthogonality property of conditional expectation yields
+\[
+\cJ(Q_\theta,\xi_\phi)-\cJ(Q_\theta,\xi_\theta)
+=
+\|\xi_\phi-\xi_\theta\|_{2,\pi_b}^2.
+\]
+Hence, in finite-support settings with
+\[
+d_{\min}
+:=
+\min_{(s,a)\in \supp(d^{\pi_b})} d^{\pi_b}(s,a)>0,
+\]
+we have
+\[
+\|\xi_\phi-\xi_\theta\|_\infty^2
+\le
+d_{\min}^{-1}
+\big(
+\cJ(Q_\theta,\xi_\phi)-\cJ(Q_\theta,\xi_\theta)
+\big).
+\]
+Thus the tracking term in Theorem~\ref{thm:dsg_convergence} is directly controlled by the excess
+auxiliary regression error, providing a formal rationale for using multiple \(\xi\)-updates per critic update.
+\end{remark}
+
+
+\section{Experiments}
+
+\subsection{DMPO macro-action benchmarks}
+\label{ssec:dmpo_macro_benchmarks}
+
+We evaluate Stochastic-TBRM on WebShop, ScienceWorld, and ALFWorld, the three interactive agent
+benchmarks used in the DMPO suite \citep{shi2024direct}. We use the DMPO release as a source of
+environments, task splits, and offline ReAct demonstrations, but our policy is value-based rather than
+generative preference optimization. Stochastic-TBRM trains a text-conditioned critic with outputs
+$Q(s,a)$ and $\xi(s,a)$ over a finite macro-action set. At deployment, the critic selects the macro action,
+and a fixed micro-policy language model writes the concrete executable ReAct command under that macro
+constraint.
+
+\paragraph{State and action design.}
+The state $s_h$ is the rendered ReAct context at turn $h$, including the task instruction, previous
+thought/action pairs, environment observations, and compact benchmark state features when available. The
+macro action $a_h$ is a benchmark-specific abstraction of the next environment command. WebShop uses a
+fine-grained action space that separates search, product clicks, option clicks, navigation clicks, and
+purchase actions. ScienceWorld uses environment verb classes such as \texttt{look}, \texttt{teleport},
+\texttt{focus}, \texttt{pick\_up}, \texttt{pour}, and \texttt{select}. ALFWorld uses target-aware household
+macros such as \texttt{go\_to\_search}, \texttt{take\_target}, \texttt{put\_target}, and
+\texttt{toggle\_target}. Appendix~\ref{app:experiment_details} lists the exact action spaces.
+
+\paragraph{Training data.}
+Offline training starts from the DMPO SFT ReAct trajectories. Each assistant command is parsed into a
+macro-action label, while the full prefix before that command is treated as the state. WebShop retains
+the scalar trajectory score provided by the source data; ScienceWorld and ALFWorld use successful expert
+trajectories with terminal label $1$. Table~\ref{tab:dmpo_replay_stats} summarizes the replay data after
+this preprocessing.
+
+\begin{table}[ht!]
+\centering
+\caption{Prepared offline replay data used for Stochastic-TBRM training.}
+\label{tab:dmpo_replay_stats}
+\begin{tabular}{lrrrr}
+\toprule
+Benchmark & Trajectories & Transitions & Avg. transitions & Avg. label \\
+\midrule
+WebShop & 1{,}824 & 7{,}103 & 3.89 & 0.830 \\
+ScienceWorld & 1{,}483 & 19{,}880 & 13.41 & 1.000 \\
+ALFWorld & 3{,}119 & 30{,}657 & 9.83 & 1.000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Policy construction.}
+The critic uses \texttt{Skywork/Skywork-Reward-V2-Llama-3.1-8B} as the shared text backbone with LoRA
+adapters and separate linear heads for $Q$ and $\xi$. During online evaluation we use deterministic
+macro-action selection,
+\[
+    a_h \in \arg\max_{a\in\mathcal A_{\mathrm{valid}}(s_h)} Q(s_h,a),
+\]
+where $\mathcal A_{\mathrm{valid}}(s_h)$ is the benchmark-valid macro mask. The selected macro and current
+ReAct history are then passed to \texttt{Qwen/Qwen3.5-4B}, which emits the concrete
+\texttt{Thought:}/\texttt{Action:} text. For WebShop, the reported Stochastic-TBRM result intentionally
+does \emph{not} use structured product scorers, structured option scorers, learned click rankers, or action
+repair; the result therefore reflects the learned macro critic plus the generic Qwen micro-policy.
+
+\paragraph{Baselines and metrics.}
+We compare against a Qwen3.5-4B DMPO baseline trained with the same benchmark interfaces. Scores are
+environment rewards averaged over the test split, and success is the fraction of episodes that reach the
+benchmark success criterion. The ScienceWorld test split in the DMPO release contains 211 tasks, although
+the original benchmark configuration names a larger task pool; all ScienceWorld numbers below are computed
+over these 211 held-out tasks.
+
+\begin{table}[ht!]
+\centering
+\caption{Held-out benchmark results. WebShop reports the no-scorer Stochastic-TBRM configuration, excluding
+structured product/option candidate selection.}
+\label{tab:dmpo_online_results}
+\begin{tabular}{llrrrrrrr}
+\toprule
+& & & \multicolumn{3}{c}{DMPO-Qwen} & \multicolumn{3}{c}{Stochastic-TBRM} \\
+\cmidrule(lr){4-6}\cmidrule(lr){7-9}
+Benchmark & Split & Episodes & Reward & Success & Steps & Reward & Success & Steps \\
+\midrule
+WebShop & test & 200 & 0.649 & 0.955 & 3.97 & \textbf{0.682} & \textbf{1.000} & 4.03 \\
+ScienceWorld & test & 211 & \textbf{0.411} & \textbf{0.422} & 30.66 & 0.323 & 0.389 & \textbf{25.93} \\
+ALFWorld & test & 134 & \textbf{0.575} & \textbf{0.575} & \textbf{25.37} & 0.470 & 0.470 & 26.04 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Stochastic-TBRM improves over the DMPO-Qwen baseline on WebShop despite using no structured
+product/option scorer. On ScienceWorld and ALFWorld, DMPO remains stronger in reward and success rate.
+These two environments require longer-horizon object tracking and more precise concrete command grounding,
+which exposes the limits of a macro critic when the chosen macro still leaves many possible executable
+commands to the micro-policy. This pattern is consistent with our diagnosis that Stochastic-TBRM learns a
+useful high-level value signal, while performance in text-game environments is sensitive to the granularity
+of the state and macro-action interface.
+
+
+
+
+\bibliography{EMNLP/bib}
+
+\appendix
+
+
+
+
+\clearpage
+
+\section{Experiment Details}
+\label{app:experiment_details}
+
+\paragraph{Benchmark sources and splits.}
+We use the public DMPO benchmark implementation for WebShop, ScienceWorld, and ALFWorld. The offline
+training data are the DMPO SFT ReAct demonstrations. The reported held-out evaluations use 200 WebShop
+test episodes, all 211 ScienceWorld test tasks present in the DMPO ScienceWorld test-index file, and all
+134 ALFWorld test tasks. ScienceWorld and ALFWorld development splits contain 194 and 140 tasks,
+respectively, and were used only for development diagnostics.
+
+\paragraph{Macro-action spaces.}
+The reward model uses a fixed output head over the union of all macro actions and applies the benchmark
+mask before action selection. Table~\ref{tab:macro_actions} lists the macro actions used for the reported
+Stochastic-TBRM runs. These actions are control labels for the critic only: after a macro action is selected,
+the micro-policy writes the executable command accepted by the environment.
+
+\begin{table}[h!]
+\centering
+\caption{Benchmark-specific macro-action spaces.}
+\label{tab:macro_actions}
+\begin{tabular}{lp{0.72\linewidth}}
+\toprule
+Benchmark & Macro actions \\
+\midrule
+WebShop &
+\texttt{search}, \texttt{click\_product}, \texttt{click\_option},
+\texttt{click\_navigation}, \texttt{click\_info}, \texttt{buy} \\
+ScienceWorld &
+\texttt{open}, \texttt{close}, \texttt{activate}, \texttt{deactivate}, \texttt{connect},
+\texttt{disconnect}, \texttt{use}, \texttt{look}, \texttt{look\_at}, \texttt{examine},
+\texttt{read}, \texttt{move}, \texttt{pick\_up}, \texttt{take}, \texttt{put},
+\texttt{pour}, \texttt{mix}, \texttt{teleport}, \texttt{focus}, \texttt{wait},
+\texttt{drop}, \texttt{select} \\
+ALFWorld &
+\texttt{go\_to\_search}, \texttt{go\_to\_object}, \texttt{go\_to\_target},
+\texttt{open\_current}, \texttt{take\_target}, \texttt{put\_target},
+\texttt{clean\_target}, \texttt{heat\_target}, \texttt{cool\_target},
+\texttt{toggle\_target}, \texttt{close}, \texttt{use}, \texttt{examine},
+\texttt{look}, \texttt{inventory}, \texttt{think} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Offline trajectory processing.}
+For each assistant turn, the prefix ending at the previous environment observation is treated as $s_h$,
+and the assistant command is mapped to one macro action $a_h$. The terminal trajectory label is the only
+supervision signal; no dense process labels or per-step rewards are added. WebShop states additionally
+include compact page features such as page type, buy availability, selected product status, visible product
+identifiers, and selected option memory. The ALFWorld run uses a compact memory feature that records
+search progress and object/destination status. The ScienceWorld run uses the rendered ReAct state without
+additional structured candidate scoring. The replay sizes are those in Table~\ref{tab:dmpo_replay_stats}.
+
+\paragraph{Reward-model training.}
+The $Q$ and $\xi$ functions share the \texttt{Skywork/Skywork-Reward-V2-Llama-3.1-8B} backbone, loaded in
+bf16 with automatic device placement and gradient checkpointing. We train LoRA adapters with rank 16,
+scaling factor 32, dropout 0, and target modules
+\texttt{q\_proj}, \texttt{k\_proj}, \texttt{v\_proj}, and \texttt{o\_proj}. The $Q$ head is optimized with
+Adafactor and the $\xi$ head with AdamW. Both use zero weight decay. Table~\ref{tab:tbrm_training_hparams}
+gives the benchmark-specific hyperparameters used for the reported runs.
+
+\begin{table}[h!]
+\centering
+\caption{Training hyperparameters for the reported Stochastic-TBRM benchmark runs.}
+\label{tab:tbrm_training_hparams}
+\begin{tabular}{lrrrrr}
+\toprule
+Benchmark & BC steps & TBRM iters. & LR($Q$) & LR($\xi$) & Replay cap. \\
+\midrule
+WebShop & 200 & 100 & $2{\times}10^{-5}$ & $5{\times}10^{-5}$ & 512 \\
+ScienceWorld & 100 & 2{,}000 & $5{\times}10^{-5}$ & $1{\times}10^{-4}$ & 512 \\
+ALFWorld & 100 & 10 & $2{\times}10^{-5}$ & $5{\times}10^{-5}$ & 512 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent Common hyperparameters are: discount $\gamma=0.8$, auxiliary updates per outer iteration $=4$,
+trajectory batch size $=8$, transition batch size $=64$, maximum state length $=2{,}048$ tokens, bf16
+training precision, and random seed $42$. Behavior-cloning warm starts fit the macro-action distribution
+with softmax cross entropy over the same action head before Stochastic-TBRM optimization begins.
+
+\paragraph{Macro-to-micro online evaluation.}
+Online evaluation uses the saved Stochastic-TBRM checkpoint only to compute $Q(s,a)$ and $\xi(s,a)$.
+We select the valid macro action with largest $Q(s,a)$ and then call \texttt{Qwen/Qwen3.5-4B} with
+temperature $0$, top-$p=1$, and a 192-token generation budget. The generator is instructed to emit a
+ReAct-style \texttt{Thought:}/\texttt{Action:} response whose action is consistent with the selected macro.
+The benchmark environment executes the generated \texttt{Action:} line, and the next observation is appended
+to the history before the critic is queried again. WebShop evaluation disables action repair, learned click
+rankers, structured product scoring, and structured option scoring. ALFWorld uses unavailable-macro masks
+for refined actions; ScienceWorld and WebShop use benchmark-valid masks.
+
+\paragraph{DMPO-Qwen baseline.}
+The DMPO baseline uses \texttt{Qwen/Qwen3.5-4B} with LoRA adapters. For ScienceWorld and ALFWorld, we first
+train an SFT adapter for three epochs on the DMPO SFT split, collect rollouts from the SFT policy on the
+training tasks, build expert-versus-SFT preference pairs, and train the DMPO adapter for three epochs with
+effective batch size 32, learning rate $10^{-6}$, $\beta=0.1$, and $\gamma=0.7$. This produced 1{,}444
+ScienceWorld preference pairs and 2{,}173 ALFWorld preference pairs. The WebShop DMPO-Qwen baseline uses
+153 preference pairs collected from 200 Qwen rollouts and is trained for 200 optimizer steps with the same
+Qwen backbone. All DMPO evaluations use greedy decoding with max generation length 192.
+
+\paragraph{Offline diagnostics.}
+During development, we also used an offline checkpoint diagnostic that reloads the learned critic and
+measures induced-return prediction error on sampled replay trajectories. This diagnostic is only a
+checkpoint sanity check; it does not interact with the simulator and is not reported as a benchmark score.
+
+\clearpage
+
+\section{Additional Proofs}
+\label{app:main_proofs}
+
+\subsection{Proofs deferred from the main text}
+
+\begin{proof}[Proof of Lemma~\ref{lem:xi_best_response}]
+For each fixed $(s,a)$, $\xi(s,a)$ minimizes the conditional risk
+$\EE[(V_Q(s')-z)^2\mid s,a]$ over $z\in\R$, whose unique minimizer is
+$z=\EE[V_Q(s')\mid s,a]$.
+\end{proof}
+
+\begin{proof}[Proof of Lemma~\ref{lem:traj_residual_equals_traj_bellman_residual}]
+Expand and substitute $\xi_Q(s_h,a_h)=\EE[V_Q(s_{h+1})\mid s_h,a_h]$:
+\begin{align*}
+G_{Q,\xi_Q}(\tau)-R(\tau)
+&=\sum_{h=0}^{H-1}\gamma^h\Big(Q(s_h,a_h)-\gamma\xi_Q(s_h,a_h)-R(s_h,a_h)\Big)\\
+&=-\sum_{h=0}^{H-1}\gamma^h\Big(R(s_h,a_h)+\gamma\EE[V_Q(s_{h+1})\mid s_h,a_h]-Q(s_h,a_h)\Big)\\
+&=-\sum_{h=0}^{H-1}\gamma^h\big((TQ)(s_h,a_h)-Q(s_h,a_h)\big).
+\end{align*}
+\end{proof}
+
+\begin{proof}[Proof of Lemma~\ref{lem:T_contraction_unique_fixed_point}]
+For any $s$, the log-sum-exp map is $1$-Lipschitz in $\|\cdot\|_\infty$:
+$|V_{Q_1}(s)-V_{Q_2}(s)|\le \max_a |Q_1(s,a)-Q_2(s,a)|$.
+Taking conditional expectation and then supremum over $(s,a)$ yields \eqref{eq:T_contraction}.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:identification_Q_xi}]
+(\emph{Achievability.})
+For $Q=Q^\star$, define $\xi^\star(s,a)=\EE[V^\star(s')\mid s,a]$. The Bellman fixed-point equation
+$Q^\star(s,a)=R(s,a)+\gamma\EE[V^\star(s')\mid s,a]$ implies $\widehat R_{Q^\star,\xi^\star}(s,a)=R(s,a)$ pointwise,
+and hence $G_{Q^\star,\xi^\star}(\tau)=R(\tau)$ for all $\tau$, so $\cL_{\mathrm{traj}}(Q^\star)=0$.
+
+(\emph{Identification on support.})
+Let $Q$ satisfy $\cL_{\mathrm{traj}}(Q)=0$. Then $G_{Q,\xi_Q}(\tau)=R(\tau)$ $\mathbb P^{\pi_b}$-a.s.
+By Lemma~\ref{lem:traj_residual_equals_traj_bellman_residual}, this implies
+\[
+\sum_{h=0}^{H-1}\gamma^h\,\big((TQ)(s_h,a_h)-Q(s_h,a_h)\big)=0
+\qquad \mathbb P^{\pi_b}\text{-a.s.}
+\]
+Apply Assumption~\ref{assm:no_cancellation} with
+$f(s,a):=(TQ)(s,a)-Q(s,a)$ to conclude $f(s,a)=0$ for all $(s,a)\in\supp(d^{\pi_b})$,
+i.e., \eqref{eq:identification_fixed_point_on_support} holds.
+
+If $\supp(d^{\pi_b})=\cS\times\cA$, then $Q$ is a global fixed point of $T$; by Lemma~\ref{lem:T_contraction_unique_fixed_point},
+the fixed point is unique, hence $Q=Q^\star$. Finally, $\xi=\xi_Q=\EE[V_Q(s')\mid s,a]$ by Lemma~\ref{lem:xi_best_response},
+so with $Q=Q^\star$ we have $\xi=\xi^\star$.
+\end{proof}
+
+\begin{proof}[Proof of Proposition~\ref{prop:dsg_bias_decomposition}]
+For shorthand, write
+\[
+\epsilon_\theta(\tau)
+:=
+G_{Q_\theta,\xi_\theta}(\tau)-Y(\tau),
+\qquad
+\epsilon_{\theta,\phi}(\tau)
+:=
+G_{Q_\theta,\xi_\phi}(\tau)-Y(\tau).
+\]
+By the chain rule,
+\[
+\nabla_\theta F(\theta)
+=
+2\,\EE\!\left[
+\epsilon_\theta(\tau)\,
+\nabla_\theta G_{Q_\theta,\xi_\theta}(\tau)
+\right].
+\]
+Moreover,
+\[
+\nabla_\theta G_{Q_\theta,\xi_\theta}(\tau)
+=
+\sum_{h=0}^{H-1}\gamma^h
+\Big(
+\nabla_\theta Q_\theta(s_h,a_h)
+-
+\gamma\,\nabla_\theta \xi_\theta(s_h,a_h)
+\Big).
+\]
+Hence
+\begin{align}
+\nabla_\theta F(\theta)-g_{\mathrm{DSG}}(\theta,\xi_\theta)
+&=
+-2\gamma\,
+\EE\!\left[
+\epsilon_\theta(\tau)
+\sum_{h=0}^{H-1}\gamma^h
+\nabla_\theta \xi_\theta(s_h,a_h)
+\right].
+\label{eq:dsg_exact_bias}
+\end{align}
+
+Next, by definition of \(\xi_\theta\),
+\[
+\nabla_\theta \xi_\theta(s,a)
+=
+\EE\!\left[\nabla_\theta V_{Q_\theta}(s')\mid s,a\right].
+\]
+Also,
+\[
+\nabla_\theta V_{Q_\theta}(s)
+=
+\sum_{a\in\mathcal A}\pi_{Q_\theta}(a\mid s)\nabla_\theta Q_\theta(s,a),
+\]
+so Assumption~\ref{assm:dsg_jacobian} implies
+\[
+\|\nabla_\theta \xi_\theta(s,a)\|_2
+\le
+B_Q.
+\]
+Using \eqref{eq:dsg_exact_bias}, Cauchy--Schwarz, and
+\(\sum_{h=0}^{H-1}\gamma^h=C_H\), we obtain
+\begin{align}
+\|\nabla_\theta F(\theta)-g_{\mathrm{DSG}}(\theta,\xi_\theta)\|_2
+&\le
+2\gamma C_H B_Q\,\EE[|\epsilon_\theta(\tau)|]
+\notag\\
+&\le
+2\gamma C_H B_Q \sqrt{\EE[\epsilon_\theta(\tau)^2]}
+=
+2\gamma C_H B_Q \sqrt{F(\theta)}.
+\label{eq:dsg_truncation_only}
+\end{align}
+
+It remains to control the tracking mismatch \(\xi_\phi-\xi_\theta\). By \eqref{eq:gDSG_def},
+\[
+g_{\mathrm{DSG}}(\theta,\phi)-g_{\mathrm{DSG}}(\theta,\xi_\theta)
+=
+2\,\EE\!\left[
+\big(\epsilon_{\theta,\phi}(\tau)-\epsilon_\theta(\tau)\big)
+\sum_{h=0}^{H-1}\gamma^h \nabla_\theta Q_\theta(s_h,a_h)
+\right].
+\]
+Since
+\[
+\epsilon_{\theta,\phi}(\tau)-\epsilon_\theta(\tau)
+=
+-\gamma \sum_{h=0}^{H-1}\gamma^h\big(\xi_\phi-\xi_\theta\big)(s_h,a_h),
+\]
+we have
+\[
+|\epsilon_{\theta,\phi}(\tau)-\epsilon_\theta(\tau)|
+\le
+\gamma C_H \|\xi_\phi-\xi_\theta\|_\infty.
+\]
+Together with
+\[
+\left\|
+\sum_{h=0}^{H-1}\gamma^h \nabla_\theta Q_\theta(s_h,a_h)
+\right\|_2
+\le
+C_H B_Q,
+\]
+this yields
+\begin{equation}
+\label{eq:dsg_tracking_only}
+\|g_{\mathrm{DSG}}(\theta,\phi)-g_{\mathrm{DSG}}(\theta,\xi_\theta)\|_2
+\le
+2\gamma C_H^2 B_Q \|\xi_\phi-\xi_\theta\|_\infty.
+\end{equation}
+Combining \eqref{eq:dsg_truncation_only} and \eqref{eq:dsg_tracking_only} by the triangle inequality proves
+\eqref{eq:dsg_bias_bound}. The squared bound \eqref{eq:dsg_bias_bound_squared} follows from
+\((x+y)^2\le 2x^2+2y^2\).
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:dsg_convergence}]
+Let
+\[
+e_t
+:=
+g_{\mathrm{DSG}}(\theta_t,\phi_t)-\nabla_\theta F(\theta_t).
+\]
+By Assumption~\ref{assm:dsg_smooth} and standard smoothness of \(F\),
+\[
+F(\theta_{t+1})
+\le
+F(\theta_t)
+-
+\eta \langle \nabla_\theta F(\theta_t), \hat g_t\rangle
++
+\frac{L\eta^2}{2}\|\hat g_t\|_2^2.
+\]
+Taking conditional expectation with respect to \(\mathcal F_t\), using
+Assumption~\ref{assm:dsg_variance}, and noting that
+\[
+\EE[\hat g_t\mid \mathcal F_t]
+=
+\nabla_\theta F(\theta_t)+e_t,
+\]
+gives
+\begin{align}
+\EE[F(\theta_{t+1})\mid \mathcal F_t]
+&\le
+F(\theta_t)
+-
+\eta \left\langle \nabla_\theta F(\theta_t), \nabla_\theta F(\theta_t)+e_t\right\rangle
+\notag\\
+&\qquad
++
+\frac{L\eta^2}{2}
+\EE\!\left[\|\hat g_t\|_2^2\mid \mathcal F_t\right].
+\label{eq:dsg_smooth_step}
+\end{align}
+Also,
+\[
+\EE\!\left[\|\hat g_t\|_2^2\mid \mathcal F_t\right]
+=
+\| \nabla_\theta F(\theta_t)+e_t\|_2^2
++
+\EE\!\left[\|\hat g_t-g_{\mathrm{DSG}}(\theta_t,\phi_t)\|_2^2\mid \mathcal F_t\right]
+\le
+2\|\nabla_\theta F(\theta_t)\|_2^2
++
+2\|e_t\|_2^2
++
+\sigma^2,
+\]
+and
+\[
+\left\langle \nabla_\theta F(\theta_t), \nabla_\theta F(\theta_t)+e_t\right\rangle
+\ge
+\frac12\|\nabla_\theta F(\theta_t)\|_2^2
+-
+\frac12\|e_t\|_2^2.
+\]
+Substituting these bounds into \eqref{eq:dsg_smooth_step} yields
+\[
+\EE[F(\theta_{t+1})\mid \mathcal F_t]
+\le
+F(\theta_t)
+-
+\Big(\frac{\eta}{2}-L\eta^2\Big)\|\nabla_\theta F(\theta_t)\|_2^2
++
+\Big(\frac{\eta}{2}+L\eta^2\Big)\|e_t\|_2^2
++
+\frac{L\eta^2}{2}\sigma^2.
+\]
+Since \(\eta\le 1/(4L)\),
+\[
+\frac{\eta}{2}-L\eta^2 \ge \frac{\eta}{4},
+\qquad
+\frac{\eta}{2}+L\eta^2 \le \frac{3\eta}{4}.
+\]
+Taking full expectation, summing from \(t=0\) to \(T-1\), and telescoping gives
+\[
+\frac{\eta}{4}
+\sum_{t=0}^{T-1}
+\EE\!\left[\|\nabla_\theta F(\theta_t)\|_2^2\right]
+\le
+F(\theta_0)-F_{\inf}
++
+\frac{3\eta}{4}
+\sum_{t=0}^{T-1}
+\EE[\|e_t\|_2^2]
++
+\frac{L\eta^2\sigma^2}{2}T.
+\]
+Dividing by \(\eta T/4\) and using
+\[
+\min_{0\le t\le T-1}\EE\!\left[\|\nabla_\theta F(\theta_t)\|_2^2\right]
+\le
+\frac1T\sum_{t=0}^{T-1}\EE\!\left[\|\nabla_\theta F(\theta_t)\|_2^2\right],
+\]
+we obtain
+\begin{equation}
+\label{eq:dsg_pre_rate}
+\min_{0\le t\le T-1}\EE\!\left[\|\nabla_\theta F(\theta_t)\|_2^2\right]
+\le
+\frac{4\big(F(\theta_0)-F_{\inf}\big)}{\eta T}
++
+2L\eta \sigma^2
++
+\frac{3}{T}\sum_{t=0}^{T-1}\EE[\|e_t\|_2^2].
+\end{equation}
+Finally, Proposition~\ref{prop:dsg_bias_decomposition} implies
+\[
+\|e_t\|_2^2
+\le
+8\gamma^2 C_H^2 B_Q^2\,F(\theta_t)
++
+8\gamma^2 C_H^4 B_Q^2\,\|\xi_{\phi_t}-\xi_{\theta_t}\|_\infty^2.
+\]
+Substituting this into \eqref{eq:dsg_pre_rate} and using \eqref{eq:dsg_avg_errors} yields
+\eqref{eq:dsg_main_rate}.
+\end{proof}
+
+\subsection{Proof of Lemma \ref{lem:soft-performance-difference}}
+
+\begin{lemma}[Soft performance difference via a reference function]\label{lem:soft-performance-difference}
+Let $\pi$ and $\pi^\dagger$ be two policies, and fix $\beta>0$. For each stage $h\in\{0,\dots,H-1\}$, let $f_h:\mathcal S\times\mathcal A\to\mathbb R$ be an arbitrary bounded measurable function, and define
+\[
+(T_h^\pi f_{h+1})(s,a)
+:=
+R(s,a)
++
+\gamma \, \mathbb E_{s'\sim P(\cdot\mid s,a)}
+\left[
+\mathbb E_{a'\sim \pi(\cdot\mid s')}
+\bigl[f_{h+1}(s',a')-\beta\log \pi(a'\mid s')\bigr]
+\right].
+\]
+Then,
+\[
+\begin{aligned}
+J(\pi^\dagger)-J(\pi)
+&=
+\mathbb E_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\Bigl(
+(T_h^\pi f_{h+1})(s_h,a_h)-f_h(s_h,a_h)
+\Bigr)
+\right] \\
+&\quad+
+\mathbb E_{\pi}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\Bigl(
+f_h(s_h,a_h)-(T_h^\pi f_{h+1})(s_h,a_h)
+\Bigr)
+\right] \\
+&\quad+
+\mathbb E_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\Biggl(
+f_h(s_h,a_h)-\beta\log \pi^\dagger(a_h\mid s_h)
+-\mathbb E_{a\sim\pi(\cdot\mid s_h)}\bigl[f_h(s_h,a)-\beta\log \pi(a\mid s_h)\bigr]
+\Biggr)
+\right].
+\end{aligned}
+\]
+\end{lemma}
+
+\begin{proof}
+
+% Let $V^\pi$ denote the KL-regularized value function of $\pi$, namely
+% \[
+% V^\pi(s)
+% :=
+% \mathbb{E}_\pi\!\left[
+% \sum_{t=h}^{H-1}\gamma^{\,t-h}
+% \left(
+    % R(s_t,a_t)-\beta\log \pi(a_t\mid s_t)
+% \right)
+% \;\middle|\; s_h=s
+% \right].
+% \]
+$V^\pi$ satisfies the soft Bellman equation
+\[
+V_h^\pi(s)
+=
+\mathbb{E}_{a\sim \pi(\cdot\mid s)}
+\left[
+R(s,a)-\beta\log{\pi(a\mid s)}
++\gamma \mathbb{E}_{s'\sim P(\cdot\mid s,a)} V_{h+1}^\pi(s')
+\right].
+\]
+
+Also, 
+\[
+Q_h^\pi(s,a)
+=R(s,a)+
+\gamma \mathbb{E}_{s'\sim P(\cdot\mid s,a)}
+\left[
+V_{h+1}^\pi(s')
+\right].
+\]
+
+which means
+
+\[
+V^\pi(s_h)
+=\mathbb{E}_{a_{h}\sim \pi(\cdot|s_h)}
+\left[
+Q^\pi(s_{h}, a_{h})-\beta\log \pi(a_h|s_h)
+\right].
+\]
+
+
+We start from
+\[
+J(\pi^\dagger)
+=
+\mathbb{E}_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\left(
+R(s_h,a_h)-\beta\log{\pi^\dagger(a_h\mid s_h)}
+\right)
+\right],
+\]
+and
+\[
+J(\pi)=\mathbb{E}_{s_0\sim \rho}[V^\pi(s_0)].
+\]
+Therefore,
+\[
+J(\pi^\dagger)-J(\pi)
+=
+\mathbb{E}_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\left(
+R(s_h,a_h)-\beta\log{\pi^\dagger(a_h\mid s_h)}
+\right)
+- V^\pi(s_0)
+\right].
+\]
+Using the telescoping identity
+\[
+-V^\pi(s_0)
+=
+\sum_{h=0}^{H-1}\gamma^h\bigl(\gamma V^\pi(s_{h+1})-V^\pi(s_h)\bigr),
+\]
+with the convention $V^\pi(s_H)=0$, we obtain
+\[
+\begin{aligned}
+J(\pi^\dagger)-J(\pi)
+&=
+\mathbb{E}_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\left(
+R(s_h,a_h)-\beta\log{\pi^\dagger(a_h\mid s_h)}
++\gamma V^\pi(s_{h+1})-V^\pi(s_h)
+\right)
+\right].
+\end{aligned}
+\]
+Taking conditional expectation with respect to $(s_h,a_h)$ and using the definition of $Q^\pi$ gives
+\[
+\begin{aligned}
+J(\pi^\dagger)-J(\pi)
+&=
+\mathbb{E}_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\left(
+Q^\pi(s_h,a_h)-\beta\log{\pi^\dagger(a_h\mid s_h)}
+- V^\pi(s_h)
+\right)
+\right].
+\end{aligned}
+\]
+Substituting
+\[
+V^\pi(s)
+=
+\mathbb{E}_{a\sim \pi(\cdot\mid s)}
+\left[
+Q^\pi(s,a)-\beta\log{\pi(a\mid s)}
+\right]
+\]
+yields
+\[
+\begin{aligned}
+J(\pi^\dagger)-J(\pi)
+&=
+\mathbb{E}_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\Biggl(
+Q^\pi(s_h,a_h)-\beta\log{\pi^\dagger(a_h\mid s_h)}-
+\mathbb{E}_{a\sim \pi(\cdot\mid s_h)}
+\left[
+Q^\pi(s_h,a)-\beta\log{\pi(a\mid s_h)}
+\right]
+\Biggr)
+\right].
+\end{aligned}
+\]
+
+Now let $f:\mathcal{S}\times\mathcal{A}\to\mathbb{R}$ be arbitrary. Add and subtract $f$ inside the last display:
+\[
+Q^\pi = f + (Q^\pi-f).
+\]
+Then
+\[
+\begin{aligned}
+J(\pi^\dagger)-J(\pi)
+&=
+\mathbb{E}_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\Biggl(
+f(s_h,a_h)-\beta\log{\pi^\dagger(a_h\mid s_h)}-\mathbb{E}_{a\sim \pi(\cdot\mid s_h)}
+\left[
+f(s_h,a)-\beta\log{\pi(a\mid s_h)}
+\right]
+\Biggr)
+\right]
+\\
+&\quad+
+\mathbb{E}_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\Bigl(
+(Q^\pi-f)(s_h,a_h)
+-
+\mathbb{E}_{a\sim \pi(\cdot\mid s_h)}[(Q^\pi-f)(s_h,a)]
+\Bigr)
+\right].
+\end{aligned}
+\]
+It remains to rewrite the second term.
+
+By the Bellman equation for $Q^\pi$,
+\[
+Q^\pi(s,a)
+=
+R(s,a)+\gamma
+\mathbb{E}_{s'\sim P(\cdot\mid s,a),\,a'\sim \pi(\cdot\mid s')}
+\left[
+Q^\pi(s',a')-\beta\log{\pi(a'\mid s')}
+\right].
+\]
+Hence
+\[
+Q^\pi - f = T^\pi f - f + \gamma P^\pi(Q^\pi-f),
+\]
+where
+\[
+(T^\pi f)(s,a)
+:=
+R(s,a)+\gamma
+\mathbb{E}_{s'\sim P(\cdot\mid s,a),\,a'\sim \pi(\cdot\mid s')}
+\left[
+f(s',a')-\beta\log{\pi(a'\mid s')}
+\right],
+\]
+and $P^\pi$ is the one-step transition kernel induced by $P$ and $\pi$.
+
+Unrolling this identity along trajectories and using the same telescoping argument as above, we obtain
+\[
+\begin{aligned}
+&\mathbb{E}_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h
+\Bigl(
+(Q^\pi-f)(s_h,a_h)
+-
+\mathbb{E}_{a\sim \pi(\cdot\mid s_h)}[(Q^\pi-f)(s_h,a)]
+\Bigr)
+\right]
+\\
+&\qquad=
+\mathbb{E}_{\pi^\dagger}\!\left[
+\sum_{h=0}^{H-1}\gamma^h\bigl((T^\pi f)(s_h,a_h)-f(s_h,a_h)\bigr)
+\right]
++
+\mathbb{E}_{\pi}\!\left[
+\sum_{h=0}^{H-1}\gamma^h\bigl(f(s_h,a_h)-(T^\pi f)(s_h,a_h)\bigr)
+\right].
+\end{aligned}
+\]
+Substituting this into the previous display proves the claim.
+\end{proof}
+\subsection{Proof of Corollary \ref{cor:suboptimality-by-dtbr}}
+\begin{corollary}[Suboptimality controlled by the debiased trajectory Bellman residual]\label{cor:suboptimality-by-dtbr}
+Let $Q:\mathcal S\times\mathcal A\to\mathbb R$ be any bounded function, and define
+\[
+\pi_Q(a\mid s)\propto \exp\!\left(\frac{Q(s,a)}{\beta}\right),
+\qquad
+V_Q(s):=\beta \log \sum_{a\in\mathcal A}\exp\!\left(\frac{Q(s,a)}{\beta}\right).
+\]
+Let
+\[
+\xi_Q(s,a):=\mathbb E\!\left[V_Q(s')\mid s,a\right],
+\]
+and define the debiased trajectory return
+\[
+G_{Q,\xi_Q}(\tau)
+:=
+\sum_{h=0}^{H-1}\gamma^h\bigl(Q(s_h,a_h)-\gamma \xi_Q(s_h,a_h)\bigr).
+\]
+Then
+\[
+J(\pi^\star)-J(\pi_Q)
+\le
+2\max_{\pi\in\{\pi^\star,\pi_Q\}}
+\left|
+\mathbb E_{\tau\sim P^\pi}
+\bigl[G_{Q,\xi_Q}(\tau)-R(\tau)\bigr]
+\right|.
+\]
+Equivalently, since
+\[
+G_{Q,\xi_Q}(\tau)-R(\tau)
+=
+-\sum_{h=0}^{H-1}\gamma^h\bigl((TQ)(s_h,a_h)-Q(s_h,a_h)\bigr),
+\]
+we also have
+\[
+J(\pi^\star)-J(\pi_Q)
+\le
+2\max_{\pi\in\{\pi^\star,\pi_Q\}}
+\left|
+\mathbb E_{\tau\sim P^\pi}
+\left[
+\sum_{h=0}^{H-1}\gamma^h\bigl((TQ)(s_h,a_h)-Q(s_h,a_h)\bigr)
+\right]
+\right|.
+\]
+\end{corollary}
+
+\begin{proof}
+Apply Lemma~\ref{lem:soft-performance-difference} with $\pi^\dagger=\pi^\star$, $\pi=\pi_Q$, and $f_h=Q$ for all $h$.
+By definition of $\pi_Q(a\mid s)\propto \exp(Q(s,a)/\beta)$, we have
+\[
+V_Q(s)
+=
+\mathbb E_{a\sim\pi_Q(\cdot\mid s)}
+\bigl[Q(s,a)-\beta \log \pi_Q(a\mid s)\bigr].
+\]
+Hence, for every $(s,a)$,
+\[
+(TQ)(s,a)
+=
+R(s,a)+\gamma \mathbb E_{s'\sim P(\cdot\mid s,a)}[V_Q(s')]
+=
+R(s,a)+\gamma \mathbb E_{s'\sim P(\cdot\mid s,a)}
+\Bigl[
+\mathbb E_{a'\sim\pi_Q(\cdot\mid s')}
+\bigl(Q(s',a')-\beta \log \pi_Q(a'\mid s')\bigr)
+\Bigr].
+\]
+Therefore, in the notation of Lemma~\ref{lem:soft-performance-difference},
+\[
+T_h^{\pi_Q}Q = TQ
+\qquad\text{for all }h.
+\]
+
+Moreover, since $\pi_Q$ is the softmax policy induced by $Q$, it maximizes
+$\nu\mapsto \mathbb E_{a\sim\nu(\cdot\mid s)}[Q(s,a)-\beta\log\nu(a\mid s)]$ for every $s$. Hence
+\[
+\mathbb E_{a\sim\pi^\star(\cdot\mid s)}
+\bigl[Q(s,a)-\beta\log\pi^\star(a\mid s)\bigr]
+-
+\mathbb E_{a\sim\pi_Q(\cdot\mid s)}
+\bigl[Q(s,a)-\beta\log\pi_Q(a\mid s)\bigr]
+\le 0
+\]
+for every $s$. Thus the third term in Lemma~\ref{lem:soft-performance-difference} is nonpositive when
+$\pi^\dagger=\pi^\star$, $\pi=\pi_Q$, and $f_h=Q$.
+Applying Lemma~\ref{lem:soft-performance-difference} yields
+\[
+\begin{aligned}
+J(\pi^\star)-J(\pi_Q)
+&\le
+\mathbb E_{\pi^\star}\!\left[
+\sum_{h=0}^{H-1}\gamma^h\bigl((TQ)(s_h,a_h)-Q(s_h,a_h)\bigr)
+\right]
+\\
+&\quad+
+\mathbb E_{\pi_Q}\!\left[
+\sum_{h=0}^{H-1}\gamma^h\bigl(Q(s_h,a_h)-(TQ)(s_h,a_h)\bigr)
+\right].
+\end{aligned}
+\]
+Hence
+\[
+J(\pi^\star)-J(\pi_Q)
+\le
+\left|
+\mathbb E_{\pi^\star}\!\left[
+\sum_{h=0}^{H-1}\gamma^h\bigl((TQ)(s_h,a_h)-Q(s_h,a_h)\bigr)
+\right]
+\right|
++
+\left|
+\mathbb E_{\pi_Q}\!\left[
+\sum_{h=0}^{H-1}\gamma^h\bigl((TQ)(s_h,a_h)-Q(s_h,a_h)\bigr)
+\right]
+\right|.
+\]
+Using $|x|+|y|\le 2\max\{|x|,|y|\}$, we obtain
+\[
+J(\pi^\star)-J(\pi_Q)
+\le
+2\max_{\pi\in\{\pi^\star,\pi_Q\}}
+\left|
+\mathbb E_{\tau\sim P^\pi}
+\left[
+\sum_{h=0}^{H-1}\gamma^h\bigl((TQ)(s_h,a_h)-Q(s_h,a_h)\bigr)
+\right]
+\right|.
+\]
+
+Finally, by Lemma~\ref{lem:traj_residual_equals_traj_bellman_residual} and the definition
+$\xi_Q(s,a)=\mathbb E[V_Q(s')\mid s,a]$, we have
+\[
+(TQ)(s,a)=R(s,a)+\gamma \xi_Q(s,a),
+\]
+so
+\[
+\begin{aligned}
+G_{Q,\xi_Q}(\tau)-R(\tau)
+&=
+\sum_{h=0}^{H-1}\gamma^h\bigl(Q(s_h,a_h)-\gamma \xi_Q(s_h,a_h)-R(s_h,a_h)\bigr) \\
+&=
+-\sum_{h=0}^{H-1}\gamma^h\bigl((TQ)(s_h,a_h)-Q(s_h,a_h)\bigr).
+\end{aligned}
+\]
+Substituting this identity into the previous display gives the first bound as well.
+\end{proof}
+
+\begin{lemma}[Change-of-trajectory-measure]\label{lem:change-of-measure}
+Let $\pi$ and $\mu$ be two Markov policies on an episodic horizon-$H$ MDP, and let
+$d_h^\pi, d_h^\mu \in \Delta(\mathcal S \times \mathcal A)$
+denote their stage-$h$ occupancy measures. Then
+\[
+\sup_{f}
+\frac{
+\left(
+\mathbb E_{\tau\sim P^\pi}
+\left[
+\sum_{h=0}^{H-1} f_h(s_h,a_h)
+\right]
+\right)^2
+}{
+\mathbb E_{\tau\sim P^\mu}
+\left[
+\left(\sum_{h=0}^{H-1} f_h(s_h,a_h)\right)^2
+\right]
+}
+\;\le\;
+1+\sum_{h=0}^{H-1}\chi^2(d_h^\pi \,\|\, d_h^\mu),
+\]
+where the supremum is taken over all measurable collections
+$\{f_h:\mathcal S\times\mathcal A\to\mathbb R\}_{h=0}^{H-1}$.
+\end{lemma}
+
+
+\begin{corollary}
+For any bounded $Q$, letting
+\[
+\delta_Q(s,a):=(TQ)(s,a)-Q(s,a),
+\]
+we have
+\[
+\left(
+\mathbb E_{\tau\sim P^\pi}
+\left[
+\sum_{h=0}^{H-1}\gamma^h \delta_Q(s_h,a_h)
+\right]
+\right)^2
+\le
+\Bigl(1+\sum_{h=0}^{H-1}\chi^2(d_h^\pi\|d_h^{\pi_b})\Bigr)
+\,
+\mathbb E_{\tau\sim P^{\pi_b}}
+\left[
+\left(
+\sum_{h=0}^{H-1}\gamma^h \delta_Q(s_h,a_h)
+\right)^2
+\right].
+\]
+Equivalently, by Lemma~\ref{lem:traj_residual_equals_traj_bellman_residual},
+\[
+\left(
+\mathbb E_{\tau\sim P^\pi}
+\bigl[G_{Q,\xi_Q}(\tau)-R(\tau)\bigr]
+\right)^2
+\le
+\Bigl(1+\sum_{h=0}^{H-1}\chi^2(d_h^\pi\|d_h^{\pi_b})\Bigr)
+\,L_{\mathrm{traj}}(Q).
+\]
+\end{corollary}
+
+\begin{proof}
+Apply Lemma \ref{lem:change-of-measure} with $\mu=\pi_b$ and with the measurable stage-wise functions
+\[
+f_h(s,a):=\gamma^h \delta_Q(s,a)
+\qquad (h=0,\dots,H-1).
+\]
+Then
+\[
+\left(
+\mathbb E_{\tau\sim P^\pi}
+\left[
+\sum_{h=0}^{H-1}\gamma^h \delta_Q(s_h,a_h)
+\right]
+\right)^2
+\le
+\Bigl(1+\sum_{h=0}^{H-1}\chi^2(d_h^\pi\|d_h^{\pi_b})\Bigr)
+\,
+\mathbb E_{\tau\sim P^{\pi_b}}
+\left[
+\left(
+\sum_{h=0}^{H-1}\gamma^h \delta_Q(s_h,a_h)
+\right)^2
+\right].
+\]
+This proves the first claim.
+
+For the second claim, Lemma~\ref{lem:traj_residual_equals_traj_bellman_residual} states that for every trajectory $\tau$,
+\[
+G_{Q,\xi_Q}(\tau)-R(\tau)
+=
+-\sum_{h=0}^{H-1}\gamma^h\bigl((TQ)(s_h,a_h)-Q(s_h,a_h)\bigr)
+=
+-\sum_{h=0}^{H-1}\gamma^h \delta_Q(s_h,a_h).
+\]
+Therefore,
+\[
+\left(
+\mathbb E_{\tau\sim P^\pi}
+\bigl[G_{Q,\xi_Q}(\tau)-R(\tau)\bigr]
+\right)^2
+=
+\left(
+\mathbb E_{\tau\sim P^\pi}
+\left[
+\sum_{h=0}^{H-1}\gamma^h \delta_Q(s_h,a_h)
+\right]
+\right)^2,
+\]
+and
+\[
+L_{\mathrm{traj}}(Q)
+=
+\mathbb E_{\tau\sim P^{\pi_b}}
+\left[
+\bigl(G_{Q,\xi_Q}(\tau)-R(\tau)\bigr)^2
+\right]
+=
+\mathbb E_{\tau\sim P^{\pi_b}}
+\left[
+\left(
+\sum_{h=0}^{H-1}\gamma^h \delta_Q(s_h,a_h)
+\right)^2
+\right].
+\]
+Substituting these identities into the first bound yields the second claim.
+\end{proof}
+\end{document}

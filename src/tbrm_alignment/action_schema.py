@@ -52,6 +52,41 @@ class MacroAction(str, Enum):
     INVENTORY = "inventory"
     SELECT = "select"
     THINK = "think"
+    CLICK_PRODUCT = "click_product"
+    CLICK_OPTION = "click_option"
+    CLICK_NAVIGATION = "click_navigation"
+    CLICK_INFO = "click_info"
+    GO_TO_SEARCH = "go_to_search"
+    GO_TO_TARGET = "go_to_target"
+    GO_TO_OBJECT = "go_to_object"
+    OPEN_CURRENT = "open_current"
+    TAKE_TARGET = "take_target"
+    PUT_TARGET = "put_target"
+    CLEAN_TARGET = "clean_target"
+    HEAT_TARGET = "heat_target"
+    COOL_TARGET = "cool_target"
+    TOGGLE_TARGET = "toggle_target"
+    LOOK_AROUND = "look_around"
+    TELEPORT_GOAL = "teleport_goal"
+    TELEPORT_EXPLORE = "teleport_explore"
+    FOCUS_TARGET = "focus_target"
+    PICK_UP_TARGET = "pick_up_target"
+    PICK_UP_TOOL = "pick_up_tool"
+    PLACE_TARGET = "place_target"
+    USE_TOOL_ON_TARGET = "use_tool_on_target"
+    LOOK_AT_TARGET = "look_at_target"
+    EXAMINE_TARGET = "examine_target"
+    READ_TARGET = "read_target"
+    SW_EXPLORE = "sw_explore"
+    SW_TARGET = "sw_target"
+    SW_COLLECT = "sw_collect"
+    SW_OPERATE = "sw_operate"
+    SW_PLACE = "sw_place"
+    AW_SEARCH = "aw_search"
+    AW_RETRIEVE = "aw_retrieve"
+    AW_TRANSFORM = "aw_transform"
+    AW_PLACE = "aw_place"
+    AW_RECOVER = "aw_recover"
 
 
 UNIVERSAL_ACTION_ORDER: tuple[MacroAction, ...] = (
@@ -96,7 +131,88 @@ UNIVERSAL_ACTION_ORDER: tuple[MacroAction, ...] = (
     MacroAction.INVENTORY,
     MacroAction.SELECT,
     MacroAction.THINK,
+    MacroAction.CLICK_PRODUCT,
+    MacroAction.CLICK_OPTION,
+    MacroAction.CLICK_NAVIGATION,
+    MacroAction.CLICK_INFO,
+    MacroAction.GO_TO_SEARCH,
+    MacroAction.GO_TO_TARGET,
+    MacroAction.GO_TO_OBJECT,
+    MacroAction.OPEN_CURRENT,
+    MacroAction.TAKE_TARGET,
+    MacroAction.PUT_TARGET,
+    MacroAction.CLEAN_TARGET,
+    MacroAction.HEAT_TARGET,
+    MacroAction.COOL_TARGET,
+    MacroAction.TOGGLE_TARGET,
+    MacroAction.LOOK_AROUND,
+    MacroAction.TELEPORT_GOAL,
+    MacroAction.TELEPORT_EXPLORE,
+    MacroAction.FOCUS_TARGET,
+    MacroAction.PICK_UP_TARGET,
+    MacroAction.PICK_UP_TOOL,
+    MacroAction.PLACE_TARGET,
+    MacroAction.USE_TOOL_ON_TARGET,
+    MacroAction.LOOK_AT_TARGET,
+    MacroAction.EXAMINE_TARGET,
+    MacroAction.READ_TARGET,
+    MacroAction.SW_EXPLORE,
+    MacroAction.SW_TARGET,
+    MacroAction.SW_COLLECT,
+    MacroAction.SW_OPERATE,
+    MacroAction.SW_PLACE,
+    MacroAction.AW_SEARCH,
+    MacroAction.AW_RETRIEVE,
+    MacroAction.AW_TRANSFORM,
+    MacroAction.AW_PLACE,
+    MacroAction.AW_RECOVER,
 )
+
+
+_BASE_MACRO_ACTIONS: dict[MacroAction, MacroAction] = {
+    MacroAction.GO_TO_SEARCH: MacroAction.GO_TO,
+    MacroAction.GO_TO_TARGET: MacroAction.GO_TO,
+    MacroAction.GO_TO_OBJECT: MacroAction.GO_TO,
+    MacroAction.OPEN_CURRENT: MacroAction.OPEN,
+    MacroAction.TAKE_TARGET: MacroAction.TAKE,
+    MacroAction.PUT_TARGET: MacroAction.PUT,
+    MacroAction.CLEAN_TARGET: MacroAction.CLEAN,
+    MacroAction.HEAT_TARGET: MacroAction.HEAT,
+    MacroAction.COOL_TARGET: MacroAction.COOL,
+    MacroAction.TOGGLE_TARGET: MacroAction.TOGGLE,
+    MacroAction.LOOK_AROUND: MacroAction.LOOK,
+    MacroAction.TELEPORT_GOAL: MacroAction.TELEPORT,
+    MacroAction.TELEPORT_EXPLORE: MacroAction.TELEPORT,
+    MacroAction.FOCUS_TARGET: MacroAction.FOCUS,
+    MacroAction.PICK_UP_TARGET: MacroAction.PICK_UP,
+    MacroAction.PICK_UP_TOOL: MacroAction.PICK_UP,
+    MacroAction.PLACE_TARGET: MacroAction.PUT,
+    MacroAction.USE_TOOL_ON_TARGET: MacroAction.USE,
+    MacroAction.LOOK_AT_TARGET: MacroAction.LOOK_AT,
+    MacroAction.EXAMINE_TARGET: MacroAction.EXAMINE,
+    MacroAction.READ_TARGET: MacroAction.READ,
+    MacroAction.SW_EXPLORE: MacroAction.LOOK,
+    MacroAction.SW_TARGET: MacroAction.FOCUS,
+    MacroAction.SW_COLLECT: MacroAction.PICK_UP,
+    MacroAction.SW_OPERATE: MacroAction.USE,
+    MacroAction.SW_PLACE: MacroAction.PUT,
+    MacroAction.AW_SEARCH: MacroAction.GO_TO,
+    MacroAction.AW_RETRIEVE: MacroAction.TAKE,
+    MacroAction.AW_TRANSFORM: MacroAction.USE,
+    MacroAction.AW_PLACE: MacroAction.PUT,
+    MacroAction.AW_RECOVER: MacroAction.LOOK,
+}
+
+
+def base_macro_action(action: MacroAction | str) -> MacroAction:
+    """Return the environment-level action for a refined macro action."""
+
+    normalized = (
+        action
+        if isinstance(action, MacroAction)
+        else _ACTION_ALIASES[action.strip().lower().replace("-", "_").replace(" ", "_")]
+    )
+    return _BASE_MACRO_ACTIONS.get(normalized, normalized)
 
 
 _ACTION_PATTERN = re.compile(r"^\[(?P<tag>[^\]]+)\]\s*(?P<payload>.*)$", re.DOTALL)
@@ -222,7 +338,7 @@ _ACTION_ALIASES: dict[str, MacroAction] = {
     "disconnect": MacroAction.DISCONNECT,
     "use": MacroAction.USE,
     "look": MacroAction.LOOK,
-    "look_around": MacroAction.LOOK,
+    "look_around": MacroAction.LOOK_AROUND,
     "look_at": MacroAction.LOOK_AT,
     "examine": MacroAction.EXAMINE,
     "read": MacroAction.READ,
@@ -250,6 +366,59 @@ _ACTION_ALIASES: dict[str, MacroAction] = {
     "select": MacroAction.SELECT,
     "think": MacroAction.THINK,
     "brainstorm": MacroAction.THINK,
+    "click_product": MacroAction.CLICK_PRODUCT,
+    "click_item": MacroAction.CLICK_PRODUCT,
+    "click_option": MacroAction.CLICK_OPTION,
+    "click_variant": MacroAction.CLICK_OPTION,
+    "click_navigation": MacroAction.CLICK_NAVIGATION,
+    "click_nav": MacroAction.CLICK_NAVIGATION,
+    "click_info": MacroAction.CLICK_INFO,
+    "click_tab": MacroAction.CLICK_INFO,
+    "go_to_search": MacroAction.GO_TO_SEARCH,
+    "goto_search": MacroAction.GO_TO_SEARCH,
+    "go_to_target": MacroAction.GO_TO_TARGET,
+    "goto_target": MacroAction.GO_TO_TARGET,
+    "go_to_object": MacroAction.GO_TO_OBJECT,
+    "goto_object": MacroAction.GO_TO_OBJECT,
+    "open_current": MacroAction.OPEN_CURRENT,
+    "take_target": MacroAction.TAKE_TARGET,
+    "put_target": MacroAction.PUT_TARGET,
+    "clean_target": MacroAction.CLEAN_TARGET,
+    "heat_target": MacroAction.HEAT_TARGET,
+    "cool_target": MacroAction.COOL_TARGET,
+    "toggle_target": MacroAction.TOGGLE_TARGET,
+    "teleport_goal": MacroAction.TELEPORT_GOAL,
+    "teleport_explore": MacroAction.TELEPORT_EXPLORE,
+    "focus_target": MacroAction.FOCUS_TARGET,
+    "pick_up_target": MacroAction.PICK_UP_TARGET,
+    "pickup_target": MacroAction.PICK_UP_TARGET,
+    "pick_up_tool": MacroAction.PICK_UP_TOOL,
+    "pickup_tool": MacroAction.PICK_UP_TOOL,
+    "place_target": MacroAction.PLACE_TARGET,
+    "use_tool_on_target": MacroAction.USE_TOOL_ON_TARGET,
+    "look_at_target": MacroAction.LOOK_AT_TARGET,
+    "examine_target": MacroAction.EXAMINE_TARGET,
+    "read_target": MacroAction.READ_TARGET,
+    "sw_explore": MacroAction.SW_EXPLORE,
+    "scienceworld_explore": MacroAction.SW_EXPLORE,
+    "sw_target": MacroAction.SW_TARGET,
+    "scienceworld_target": MacroAction.SW_TARGET,
+    "sw_collect": MacroAction.SW_COLLECT,
+    "scienceworld_collect": MacroAction.SW_COLLECT,
+    "sw_operate": MacroAction.SW_OPERATE,
+    "scienceworld_operate": MacroAction.SW_OPERATE,
+    "sw_place": MacroAction.SW_PLACE,
+    "scienceworld_place": MacroAction.SW_PLACE,
+    "aw_search": MacroAction.AW_SEARCH,
+    "alfworld_search": MacroAction.AW_SEARCH,
+    "aw_retrieve": MacroAction.AW_RETRIEVE,
+    "alfworld_retrieve": MacroAction.AW_RETRIEVE,
+    "aw_transform": MacroAction.AW_TRANSFORM,
+    "alfworld_transform": MacroAction.AW_TRANSFORM,
+    "aw_place": MacroAction.AW_PLACE,
+    "alfworld_place": MacroAction.AW_PLACE,
+    "aw_recover": MacroAction.AW_RECOVER,
+    "alfworld_recover": MacroAction.AW_RECOVER,
 }
 
 
@@ -379,6 +548,18 @@ DMPO_WEBSHOP_SCHEMA = _schema(
     ),
 )
 
+DMPO_WEBSHOP_FINE_SCHEMA = _schema(
+    "dmpo-webshop-fine",
+    (
+        MacroAction.SEARCH,
+        MacroAction.CLICK_PRODUCT,
+        MacroAction.CLICK_OPTION,
+        MacroAction.CLICK_NAVIGATION,
+        MacroAction.CLICK_INFO,
+        MacroAction.BUY,
+    ),
+)
+
 DMPO_SCIWORLD_SCHEMA = _schema(
     "dmpo-scienceworld",
     (
@@ -407,6 +588,51 @@ DMPO_SCIWORLD_SCHEMA = _schema(
     ),
 )
 
+DMPO_SCIWORLD_REFINED_SCHEMA = _schema(
+    "dmpo-scienceworld-refined",
+    (
+        MacroAction.LOOK_AROUND,
+        MacroAction.TELEPORT_GOAL,
+        MacroAction.TELEPORT_EXPLORE,
+        MacroAction.FOCUS_TARGET,
+        MacroAction.PICK_UP_TARGET,
+        MacroAction.PICK_UP_TOOL,
+        MacroAction.PLACE_TARGET,
+        MacroAction.USE_TOOL_ON_TARGET,
+        MacroAction.LOOK_AT_TARGET,
+        MacroAction.EXAMINE_TARGET,
+        MacroAction.READ_TARGET,
+        MacroAction.LOOK_AT,
+        MacroAction.EXAMINE,
+        MacroAction.READ,
+        MacroAction.OPEN,
+        MacroAction.CLOSE,
+        MacroAction.ACTIVATE,
+        MacroAction.DEACTIVATE,
+        MacroAction.CONNECT,
+        MacroAction.DISCONNECT,
+        MacroAction.MOVE,
+        MacroAction.TAKE,
+        MacroAction.PUT,
+        MacroAction.POUR,
+        MacroAction.MIX,
+        MacroAction.DROP,
+        MacroAction.SELECT,
+        MacroAction.WAIT,
+    ),
+)
+
+DMPO_SCIWORLD_PHASE_SCHEMA = _schema(
+    "dmpo-scienceworld-phase",
+    (
+        MacroAction.SW_EXPLORE,
+        MacroAction.SW_TARGET,
+        MacroAction.SW_COLLECT,
+        MacroAction.SW_OPERATE,
+        MacroAction.SW_PLACE,
+    ),
+)
+
 DMPO_ALFWORLD_SCHEMA = _schema(
     "dmpo-alfworld",
     (
@@ -427,6 +653,39 @@ DMPO_ALFWORLD_SCHEMA = _schema(
     ),
 )
 
+DMPO_ALFWORLD_REFINED_SCHEMA = _schema(
+    "dmpo-alfworld-refined",
+    (
+        MacroAction.GO_TO_SEARCH,
+        MacroAction.GO_TO_OBJECT,
+        MacroAction.GO_TO_TARGET,
+        MacroAction.OPEN_CURRENT,
+        MacroAction.TAKE_TARGET,
+        MacroAction.PUT_TARGET,
+        MacroAction.CLEAN_TARGET,
+        MacroAction.HEAT_TARGET,
+        MacroAction.COOL_TARGET,
+        MacroAction.TOGGLE_TARGET,
+        MacroAction.CLOSE,
+        MacroAction.USE,
+        MacroAction.EXAMINE,
+        MacroAction.LOOK,
+        MacroAction.INVENTORY,
+        MacroAction.THINK,
+    ),
+)
+
+DMPO_ALFWORLD_PHASE_SCHEMA = _schema(
+    "dmpo-alfworld-phase",
+    (
+        MacroAction.AW_SEARCH,
+        MacroAction.AW_RETRIEVE,
+        MacroAction.AW_TRANSFORM,
+        MacroAction.AW_PLACE,
+        MacroAction.AW_RECOVER,
+    ),
+)
+
 
 _BENCHMARK_SCHEMAS: dict[str, ActionSchema] = {
     "functiongym": USERGYM_SIMPLE_SCHEMA,
@@ -439,12 +698,26 @@ _BENCHMARK_SCHEMAS: dict[str, ActionSchema] = {
     "turtlegym": DIALOGUE_GUESS_SCHEMA,
     "webshop": DMPO_WEBSHOP_SCHEMA,
     "dmpowebshop": DMPO_WEBSHOP_SCHEMA,
+    "webshopfine": DMPO_WEBSHOP_FINE_SCHEMA,
+    "dmpowebshopfine": DMPO_WEBSHOP_FINE_SCHEMA,
     "scienceworld": DMPO_SCIWORLD_SCHEMA,
     "sciworld": DMPO_SCIWORLD_SCHEMA,
     "dmposcienceworld": DMPO_SCIWORLD_SCHEMA,
     "dmposciworld": DMPO_SCIWORLD_SCHEMA,
+    "scienceworldrefined": DMPO_SCIWORLD_REFINED_SCHEMA,
+    "sciworldrefined": DMPO_SCIWORLD_REFINED_SCHEMA,
+    "dmposcienceworldrefined": DMPO_SCIWORLD_REFINED_SCHEMA,
+    "dmposciworldrefined": DMPO_SCIWORLD_REFINED_SCHEMA,
+    "scienceworldphase": DMPO_SCIWORLD_PHASE_SCHEMA,
+    "sciworldphase": DMPO_SCIWORLD_PHASE_SCHEMA,
+    "dmposcienceworldphase": DMPO_SCIWORLD_PHASE_SCHEMA,
+    "dmposciworldphase": DMPO_SCIWORLD_PHASE_SCHEMA,
     "alfworld": DMPO_ALFWORLD_SCHEMA,
     "dmpoalfworld": DMPO_ALFWORLD_SCHEMA,
+    "alfworldrefined": DMPO_ALFWORLD_REFINED_SCHEMA,
+    "dmpoalfworldrefined": DMPO_ALFWORLD_REFINED_SCHEMA,
+    "alfworldphase": DMPO_ALFWORLD_PHASE_SCHEMA,
+    "dmpoalfworldphase": DMPO_ALFWORLD_PHASE_SCHEMA,
 }
 
 

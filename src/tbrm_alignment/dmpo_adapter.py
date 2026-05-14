@@ -19,6 +19,14 @@ from .action_schema import (
     benchmark_action_schema,
     benchmark_valid_actions,
 )
+from .dmpo_state_features import (
+    _entity_matches_any,
+    augment_dmpo_state_text,
+    alfworld_facts,
+    available_dmpo_macro_actions,
+    candidate_conditioned_dmpo_state_text,
+    scienceworld_facts,
+)
 from .stochastic_tbrm import TrajectoryExample, TurnTransition
 
 
@@ -37,6 +45,9 @@ class DMPODatasetConfig:
     max_trajectories: int | None = None
     shuffle_seed: int | None = None
     skip_unknown_actions: bool = False
+    state_features: tuple[str, ...] = ()
+    mask_unavailable_actions: bool = False
+    candidate_conditioned_q: bool = False
 
 
 def dmpo_config_from_dict(data: dict[str, Any]) -> DMPODatasetConfig:
@@ -63,6 +74,9 @@ def dmpo_config_from_dict(data: dict[str, Any]) -> DMPODatasetConfig:
         max_trajectories=_optional_int(data.get("max_trajectories")),
         shuffle_seed=_optional_int(data.get("shuffle_seed")),
         skip_unknown_actions=bool(data.get("skip_unknown_actions", False)),
+        state_features=_parse_feature_tuple(data.get("state_features")),
+        mask_unavailable_actions=bool(data.get("mask_unavailable_actions", False)),
+        candidate_conditioned_q=bool(data.get("candidate_conditioned_q", False)),
     )
 
 
@@ -180,7 +194,11 @@ def _trajectory_from_conversations(
             continue
 
         try:
-            macro_action = infer_dmpo_macro_action(config.benchmark_name, command)
+            macro_action = infer_dmpo_macro_action(
+                config.benchmark_name,
+                command,
+                history=history,
+            )
         except ValueError:
             if config.skip_unknown_actions:
                 history.append({"role": "assistant", "content": content})
@@ -194,6 +212,7 @@ def _trajectory_from_conversations(
             turn_index=turn_index,
             valid_actions=valid_actions,
             history=history,
+            state_features=config.state_features,
         )
         next_history = [*history, {"role": "assistant", "content": content}]
         done = True
@@ -212,7 +231,32 @@ def _trajectory_from_conversations(
             turn_index=turn_index + 1,
             valid_actions=valid_actions,
             history=next_history,
+            state_features=config.state_features,
         )
+        transition_valid_actions = valid_actions
+        next_valid_actions = valid_actions
+        if config.mask_unavailable_actions:
+            transition_valid_actions = available_dmpo_macro_actions(
+                config.benchmark_name,
+                history,
+                valid_actions,
+                include_actions=(macro_action,),
+            )
+            next_valid_actions = (
+                ()
+                if done
+                else available_dmpo_macro_actions(
+                    config.benchmark_name,
+                    next_history,
+                    valid_actions,
+                )
+            )
+        if config.candidate_conditioned_q:
+            state_text = candidate_conditioned_dmpo_state_text(
+                state_text,
+                macro_action=macro_action,
+                action_text=command,
+            )
 
         transitions.append(
             TurnTransition(
@@ -226,8 +270,8 @@ def _trajectory_from_conversations(
                 action_id=schema.action_id(macro_action),
                 action_text=content,
                 action_payload_text=command,
-                valid_action_ids=valid_ids,
-                next_valid_action_ids=valid_ids,
+                valid_action_ids=tuple(schema.action_id(action) for action in transition_valid_actions),
+                next_valid_action_ids=tuple(schema.action_id(action) for action in next_valid_actions),
                 reward=float(label) if done else 0.0,
                 done=done,
                 metadata={
@@ -250,7 +294,12 @@ def _trajectory_from_conversations(
     )
 
 
-def infer_dmpo_macro_action(benchmark_name: str, command_text: str) -> MacroAction:
+def infer_dmpo_macro_action(
+    benchmark_name: str,
+    command_text: str,
+    *,
+    history: list[dict[str, str]] | None = None,
+) -> MacroAction:
     benchmark = _normalized_benchmark(benchmark_name)
     command = command_text.strip()
     lowered = re.sub(r"\s+", " ", command.lower())
@@ -263,6 +312,23 @@ def infer_dmpo_macro_action(benchmark_name: str, command_text: str) -> MacroActi
             if payload in {"buy now", "buy", "purchase"}:
                 return MacroAction.BUY
             return MacroAction.CLICK
+
+    if benchmark in {"scienceworld_phase", "sciworld_phase"}:
+        base_action = infer_dmpo_macro_action("scienceworld", command_text)
+        refined_action = _refined_scienceworld_macro_action(
+            base_action,
+            lowered,
+            history or [],
+        )
+        return _phase_scienceworld_macro_action(refined_action)
+
+    if benchmark in {"scienceworld_refined", "sciworld_refined"}:
+        base_action = infer_dmpo_macro_action("scienceworld", command_text)
+        return _refined_scienceworld_macro_action(
+            base_action,
+            lowered,
+            history or [],
+        )
 
     if benchmark in {"scienceworld", "sciworld"}:
         if lowered.isdigit():
@@ -297,6 +363,23 @@ def infer_dmpo_macro_action(benchmark_name: str, command_text: str) -> MacroActi
             command_text=command_text,
         )
 
+    if benchmark == "alfworld_phase":
+        base_action = infer_dmpo_macro_action("alfworld", command_text)
+        refined_action = _refined_alfworld_macro_action(
+            base_action,
+            lowered,
+            history or [],
+        )
+        return _phase_alfworld_macro_action(refined_action, history or [])
+
+    if benchmark == "alfworld_refined":
+        base_action = infer_dmpo_macro_action("alfworld", command_text)
+        return _refined_alfworld_macro_action(
+            base_action,
+            lowered,
+            history or [],
+        )
+
     if benchmark == "alfworld":
         return _prefix_action(
             lowered,
@@ -328,6 +411,199 @@ def infer_dmpo_macro_action(benchmark_name: str, command_text: str) -> MacroActi
     raise ValueError(f"Unsupported DMPO benchmark '{benchmark_name}'.")
 
 
+def _phase_scienceworld_macro_action(refined_action: MacroAction) -> MacroAction:
+    if refined_action in {
+        MacroAction.LOOK_AROUND,
+        MacroAction.TELEPORT_GOAL,
+        MacroAction.TELEPORT_EXPLORE,
+        MacroAction.OPEN,
+        MacroAction.CLOSE,
+    }:
+        return MacroAction.SW_EXPLORE
+    if refined_action in {
+        MacroAction.FOCUS_TARGET,
+        MacroAction.LOOK_AT_TARGET,
+        MacroAction.EXAMINE_TARGET,
+        MacroAction.READ_TARGET,
+        MacroAction.LOOK_AT,
+        MacroAction.EXAMINE,
+        MacroAction.READ,
+        MacroAction.FOCUS,
+        MacroAction.LOOK,
+    }:
+        return MacroAction.SW_TARGET
+    if refined_action in {
+        MacroAction.PICK_UP_TARGET,
+        MacroAction.PICK_UP_TOOL,
+        MacroAction.PICK_UP,
+        MacroAction.TAKE,
+    }:
+        return MacroAction.SW_COLLECT
+    if refined_action in {
+        MacroAction.PLACE_TARGET,
+        MacroAction.PUT,
+        MacroAction.MOVE,
+        MacroAction.DROP,
+    }:
+        return MacroAction.SW_PLACE
+    return MacroAction.SW_OPERATE
+
+
+def _phase_alfworld_macro_action(
+    refined_action: MacroAction,
+    history: list[dict[str, str]],
+) -> MacroAction:
+    facts = alfworld_facts(history)
+    target_held = _entity_matches_any(" ".join(facts.held_objects), facts.target_objects)
+    pending_transformations = tuple(
+        item
+        for item in facts.required_transformations
+        if item not in facts.completed_transformations
+    )
+    if refined_action == MacroAction.GO_TO_SEARCH:
+        return MacroAction.AW_SEARCH
+    if refined_action == MacroAction.OPEN_CURRENT:
+        current = facts.current_receptacle
+        if current and _entity_matches_any(current, facts.target_object_locations):
+            return MacroAction.AW_RETRIEVE
+        return MacroAction.AW_SEARCH
+    if refined_action in {MacroAction.GO_TO_OBJECT, MacroAction.TAKE_TARGET}:
+        return MacroAction.AW_RETRIEVE
+    if refined_action == MacroAction.GO_TO_TARGET:
+        return MacroAction.AW_TRANSFORM if target_held and pending_transformations else MacroAction.AW_PLACE
+    if refined_action in {MacroAction.PUT_TARGET, MacroAction.PUT}:
+        return MacroAction.AW_PLACE
+    if refined_action in {
+        MacroAction.CLEAN_TARGET,
+        MacroAction.HEAT_TARGET,
+        MacroAction.COOL_TARGET,
+        MacroAction.TOGGLE_TARGET,
+        MacroAction.CLEAN,
+        MacroAction.HEAT,
+        MacroAction.COOL,
+        MacroAction.TOGGLE,
+        MacroAction.USE,
+    }:
+        return MacroAction.AW_TRANSFORM
+    if refined_action in {MacroAction.GO_TO, MacroAction.OPEN, MacroAction.TAKE}:
+        return MacroAction.AW_RETRIEVE
+    return MacroAction.AW_RECOVER
+
+
+def _refined_alfworld_macro_action(
+    base_action: MacroAction,
+    lowered_command: str,
+    history: list[dict[str, str]],
+) -> MacroAction:
+    facts = alfworld_facts(history)
+    if base_action == MacroAction.GO_TO:
+        destination = _payload_after_prefix(lowered_command, ("go to ", "go back "))
+        if destination and _entity_matches_any(destination, facts.target_object_locations):
+            return MacroAction.GO_TO_OBJECT
+        if destination and (
+            _entity_matches_any(destination, facts.target_receptacles)
+            or _entity_matches_any(destination, facts.empty_receptacles)
+        ):
+            return MacroAction.GO_TO_TARGET
+        if _entity_matches_any(" ".join(facts.held_objects), facts.target_objects):
+            return MacroAction.GO_TO_TARGET
+        return MacroAction.GO_TO_SEARCH
+    if base_action == MacroAction.OPEN:
+        return MacroAction.OPEN_CURRENT
+    if base_action == MacroAction.TAKE:
+        obj = _payload_before_separator(
+            _payload_after_prefix(lowered_command, ("take ",)),
+            (" from ",),
+        )
+        return MacroAction.TAKE_TARGET if _entity_matches_any(obj, facts.target_objects) else MacroAction.TAKE_TARGET
+    if base_action == MacroAction.PUT:
+        obj = _payload_before_separator(
+            _payload_after_prefix(lowered_command, ("put ",)),
+            (" in/on ", " into ", " in ", " on "),
+        )
+        if _entity_matches_any(obj, facts.target_objects) or _entity_matches_any(
+            " ".join(facts.held_objects),
+            facts.target_objects,
+        ):
+            return MacroAction.PUT_TARGET
+        return MacroAction.PUT_TARGET
+    if base_action == MacroAction.CLEAN:
+        return MacroAction.CLEAN_TARGET
+    if base_action == MacroAction.HEAT:
+        return MacroAction.HEAT_TARGET
+    if base_action == MacroAction.COOL:
+        return MacroAction.COOL_TARGET
+    if base_action == MacroAction.TOGGLE:
+        return MacroAction.TOGGLE_TARGET
+    return base_action
+
+
+def _refined_scienceworld_macro_action(
+    base_action: MacroAction,
+    lowered_command: str,
+    history: list[dict[str, str]],
+) -> MacroAction:
+    facts = scienceworld_facts(history)
+    if base_action == MacroAction.LOOK:
+        return MacroAction.LOOK_AROUND
+    if base_action == MacroAction.TELEPORT:
+        destination = _payload_after_prefix(lowered_command, ("teleport to ",))
+        if destination and _entity_matches_any(destination, (facts.goal_room,)):
+            return MacroAction.TELEPORT_GOAL
+        return MacroAction.TELEPORT_EXPLORE
+    if base_action == MacroAction.FOCUS:
+        return MacroAction.FOCUS_TARGET
+    if base_action == MacroAction.PICK_UP:
+        obj = _payload_after_prefix(lowered_command, ("pick up ",))
+        if _entity_matches_any(obj, facts.target_objects):
+            return MacroAction.PICK_UP_TARGET
+        return MacroAction.PICK_UP_TOOL
+    if base_action == MacroAction.LOOK_AT:
+        obj = _payload_after_prefix(lowered_command, ("look at ",))
+        return (
+            MacroAction.LOOK_AT_TARGET
+            if _entity_matches_any(obj, (*facts.target_objects, *facts.target_containers))
+            else base_action
+        )
+    if base_action == MacroAction.EXAMINE:
+        obj = _payload_after_prefix(lowered_command, ("examine ",))
+        return (
+            MacroAction.EXAMINE_TARGET
+            if _entity_matches_any(obj, (*facts.target_objects, *facts.target_containers))
+            else base_action
+        )
+    if base_action == MacroAction.READ:
+        obj = _payload_after_prefix(lowered_command, ("read ",))
+        return MacroAction.READ_TARGET if _entity_matches_any(obj, facts.target_objects) else base_action
+    if base_action in {MacroAction.PUT, MacroAction.MOVE}:
+        payload = _payload_after_prefix(lowered_command, ("put ", "move "))
+        if _entity_matches_any(payload, (*facts.target_objects, *facts.target_containers)):
+            return MacroAction.PLACE_TARGET
+        if _entity_matches_any(" ".join(facts.held_objects), facts.target_objects):
+            return MacroAction.PLACE_TARGET
+        return base_action
+    if base_action == MacroAction.USE:
+        payload = _payload_after_prefix(lowered_command, ("use ",))
+        if _entity_matches_any(payload, (*facts.target_objects, *facts.held_objects)):
+            return MacroAction.USE_TOOL_ON_TARGET
+        return base_action
+    return base_action
+
+
+def _payload_after_prefix(text: str, prefixes: tuple[str, ...]) -> str:
+    for prefix in prefixes:
+        if text.startswith(prefix):
+            return text.removeprefix(prefix).strip()
+    return text.strip()
+
+
+def _payload_before_separator(text: str, separators: tuple[str, ...]) -> str:
+    for separator in separators:
+        if separator in text:
+            return text.split(separator, 1)[0].strip()
+    return text.strip()
+
+
 def _prefix_action(
     lowered_command: str,
     rules: tuple[tuple[str, MacroAction], ...],
@@ -350,6 +626,7 @@ def _render_state(
     turn_index: int,
     valid_actions: Iterable[MacroAction],
     history: list[dict[str, str]],
+    state_features: Iterable[str] = (),
 ) -> str:
     history_text = "\n\n".join(
         f"{item['role'].upper()}:\n{item['content']}" for item in history
@@ -361,7 +638,14 @@ def _render_state(
         ("ValidActions", ", ".join(action.value for action in valid_actions)),
         ("History", history_text if history_text else "<empty>"),
     ]
-    return "\n\n".join(f"[{title}]\n{content}" for title, content in sections)
+    state_text = "\n\n".join(f"[{title}]\n{content}" for title, content in sections)
+    if state_features:
+        return augment_dmpo_state_text(
+            benchmark_name,
+            state_text,
+            features=state_features,
+        )
+    return state_text
 
 
 def _extract_react_action(text: str) -> str | None:
@@ -423,8 +707,26 @@ def _normalized_benchmark(name: str) -> str:
         "sciworld": "sciworld",
         "dmpo_scienceworld": "scienceworld",
         "dmpo_sciworld": "sciworld",
+        "scienceworldrefined": "scienceworld_refined",
+        "scienceworld_refined": "scienceworld_refined",
+        "sciworldrefined": "sciworld_refined",
+        "sciworld_refined": "sciworld_refined",
+        "dmpo_scienceworld_refined": "scienceworld_refined",
+        "dmpo_sciworld_refined": "sciworld_refined",
+        "scienceworldphase": "scienceworld_phase",
+        "scienceworld_phase": "scienceworld_phase",
+        "sciworldphase": "sciworld_phase",
+        "sciworld_phase": "sciworld_phase",
+        "dmpo_scienceworld_phase": "scienceworld_phase",
+        "dmpo_sciworld_phase": "sciworld_phase",
         "alf_world": "alfworld",
         "dmpo_alfworld": "alfworld",
+        "alfworldrefined": "alfworld_refined",
+        "alfworld_refined": "alfworld_refined",
+        "dmpo_alfworld_refined": "alfworld_refined",
+        "alfworldphase": "alfworld_phase",
+        "alfworld_phase": "alfworld_phase",
+        "dmpo_alfworld_phase": "alfworld_phase",
     }
     return aliases.get(normalized, normalized)
 
@@ -435,8 +737,16 @@ def _display_benchmark(name: str) -> str:
         return "WebShop"
     if normalized in {"scienceworld", "sciworld"}:
         return "ScienceWorld"
+    if normalized in {"scienceworld_refined", "sciworld_refined"}:
+        return "ScienceWorldRefined"
+    if normalized in {"scienceworld_phase", "sciworld_phase"}:
+        return "ScienceWorldPhase"
     if normalized == "alfworld":
         return "ALFWorld"
+    if normalized == "alfworld_refined":
+        return "ALFWorldRefined"
+    if normalized == "alfworld_phase":
+        return "ALFWorldPhase"
     return name
 
 
@@ -447,3 +757,15 @@ def _optional_int(value: Any) -> int | None:
     if text == "":
         return None
     return int(text)
+
+
+def _parse_feature_tuple(value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        values = value.split(",")
+    elif isinstance(value, Iterable):
+        values = value
+    else:
+        values = (value,)
+    return tuple(str(item).strip() for item in values if str(item).strip())

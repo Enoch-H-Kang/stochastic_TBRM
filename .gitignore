@@ -9,6 +9,8 @@
 !README.md
 !pyproject.toml
 !requirements.txt
+!docs/
+!docs/ours.tex
 
 # Python package directory.
 # Some support modules below are not DMPO-specific by name, but they are imported
@@ -19,14 +21,18 @@
 !src/tbrm_alignment/action_schema.py
 !src/tbrm_alignment/dmpo_adapter.py
 !src/tbrm_alignment/eval_dmpo_benchmark.py
+!src/tbrm_alignment/eval_qwen_dmpo_baseline.py
 !src/tbrm_alignment/eval_offline_stochastic_tbrm.py
+!src/tbrm_alignment/macro_qwen_rollout.py
 !src/tbrm_alignment/offline_data.py
 !src/tbrm_alignment/policy.py
 !src/tbrm_alignment/prepare_dmpo_offline_tbrm.py
+!src/tbrm_alignment/prepare_dmpo_preferences.py
 !src/tbrm_alignment/runtime.py
 !src/tbrm_alignment/sotopia_pi_adapter.py
 !src/tbrm_alignment/stochastic_tbrm.py
 !src/tbrm_alignment/train_offline_stochastic_tbrm.py
+!src/tbrm_alignment/train_qwen_dmpo.py
 !src/tbrm_alignment/usergym_adapter.py
 
 # DMPO configs.
@@ -45,6 +51,9 @@
 !scripts/eval_offline_skywork_reward_v2_stochastic_tbrm_dmpo.sh
 !scripts/eval_skywork_reward_v2_stochastic_tbrm_dmpo_benchmark.sh
 !scripts/run_skywork_reward_v2_stochastic_tbrm_dmpo.sh
+!scripts/run_full2000_train_then_eval_local.sh
+!scripts/serve_qwen35_transformers_openai.py
+!scripts/serve_qwen35_vllm.sh
 !scripts/smoke_run_dmpo_stochastic_tbrm.sh
 
 # Explicitly keep generated artifacts, local dependencies, credentials, caches,
@@ -55,7 +64,8 @@ benchmark_deps/
 configs/dmpo/local/
 data/
 debug/
-docs/
+docs/*
+!docs/ours.tex
 evals/
 papers/
 results/

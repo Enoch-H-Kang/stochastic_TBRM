@@ -20,6 +20,7 @@ from .runtime import (
     build_training_config,
     dump_json,
     load_yaml_config,
+    maybe_configure_attention_backend,
     maybe_apply_lora,
     maybe_enable_gradient_checkpointing,
     set_global_seed,
@@ -29,6 +30,7 @@ from .sotopia_pi_adapter import (
     sotopia_pi_config_from_dict,
 )
 from .stochastic_tbrm import StochasticTBRMTrainer, TrajectoryReplayBuffer
+from .action_schema import MacroAction, UNIVERSAL_ACTION_ORDER
 
 
 def parse_args() -> argparse.Namespace:
@@ -37,6 +39,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         help="Optional override for output.dir in the YAML config.",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        help="Optional stochastic-TBRM checkpoint to continue training from.",
     )
     parser.add_argument(
         "--force-rebuild-dataset",
@@ -83,12 +89,23 @@ def load_offline_trajectories(
     else:
         raise ValueError(f"Unsupported offline dataset '{dataset_name}'.")
 
-    return trajectories, source
+    extra_files = dataset_cfg.get("extra_data_files", dataset_cfg.get("extra_prepared_files", []))
+    if isinstance(extra_files, (str, Path)):
+        extra_files = [extra_files]
+    source_items: list[str] = [source]
+    for extra_file in extra_files or []:
+        extra_path = Path(extra_file).expanduser()
+        extra_trajectories = load_trajectory_jsonl(extra_path)
+        trajectories.extend(extra_trajectories)
+        source_items.append(str(extra_path))
+
+    return trajectories, source_items if len(source_items) > 1 else source
 
 
 def main() -> None:
     args = parse_args()
     config = load_yaml_config(args.config)
+    maybe_configure_attention_backend(config)
 
     if args.output_dir:
         config.setdefault("output", {})["dir"] = args.output_dir
@@ -132,14 +149,50 @@ def main() -> None:
     for trajectory in trajectories:
         replay_buffer.add_trajectory(trajectory)
 
-    model = build_model_from_config(config)
-    maybe_apply_lora(model, config)
+    model = build_model_from_config(config, checkpoint_dir=args.checkpoint_dir)
+    resize_cfg = dict(config.get("model", {}))
+    if bool(resize_cfg.get("resize_action_heads_to_universal", False)):
+        init_action_name = str(resize_cfg.get("initialize_new_actions_from", "click"))
+        init_action = MacroAction(init_action_name)
+        model.resize_action_heads(
+            len(UNIVERSAL_ACTION_ORDER),
+            initialize_new_from=UNIVERSAL_ACTION_ORDER.index(init_action),
+        )
+    if args.checkpoint_dir is None:
+        maybe_apply_lora(model, config)
     maybe_enable_gradient_checkpointing(model, config)
     trainer = StochasticTBRMTrainer(model, training_cfg)
 
     checkpoint_every = int(output_cfg.get("checkpoint_every", 20))
     log_every = int(output_cfg.get("log_every", 1))
     metrics_path = output_dir / "metrics.jsonl"
+    warm_start_cfg = dict(config.get("warm_start", {}))
+    bc_warm_start_steps = int(
+        warm_start_cfg.get(
+            "steps",
+            warm_start_cfg.get("bc_steps", 0),
+        )
+    )
+    bc_batch_size = int(
+        warm_start_cfg.get(
+            "batch_size",
+            warm_start_cfg.get("bc_batch_size", training_cfg.transition_batch_size),
+        )
+    )
+    bc_micro_batch_size = int(
+        warm_start_cfg.get(
+            "micro_batch_size",
+            warm_start_cfg.get("bc_micro_batch_size", bc_batch_size),
+        )
+    )
+    bc_temperature = float(
+        warm_start_cfg.get(
+            "temperature",
+            warm_start_cfg.get("bc_temperature", training_cfg.temperature),
+        )
+    )
+    bc_log_every = int(warm_start_cfg.get("log_every", log_every))
+    save_bc_checkpoint = bool(warm_start_cfg.get("save_checkpoint", True))
 
     print(
         "Loaded offline dataset: "
@@ -148,6 +201,53 @@ def main() -> None:
         f"avg_label={summary['avg_label']:.4f}, "
         f"success_rate={summary['success_rate']:.3f}"
     )
+
+    if bc_warm_start_steps > 0:
+        bc_metrics_path = output_dir / "bc_warm_start_metrics.jsonl"
+        print(
+            "Running behavior-cloning warm start: "
+            f"steps={bc_warm_start_steps}, "
+            f"batch_size={bc_batch_size}, "
+            f"micro_batch_size={bc_micro_batch_size}, "
+            f"temperature={bc_temperature:.4f}"
+        )
+        for step in range(1, bc_warm_start_steps + 1):
+            bc_metrics = trainer.train_behavior_cloning_step(
+                replay_buffer,
+                batch_size=bc_batch_size,
+                micro_batch_size=bc_micro_batch_size,
+                temperature=bc_temperature,
+            )
+            record = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "step": step,
+                "benchmark": benchmark_label,
+                "dataset": summary,
+                "warm_start": asdict(bc_metrics),
+            }
+            append_jsonl(bc_metrics_path, record)
+            if step % bc_log_every == 0:
+                print(
+                    f"[bc {step:04d}] "
+                    f"loss={bc_metrics.loss:.4f} "
+                    f"acc={bc_metrics.accuracy:.4f} "
+                    f"p_action={bc_metrics.selected_action_probability:.4f}"
+                )
+        if save_bc_checkpoint:
+            model.save_checkpoint(
+                output_dir / "bc_warm_start_checkpoint",
+                metadata={
+                    "iteration": 0,
+                    "warm_start_steps": bc_warm_start_steps,
+                    "warm_start_batch_size": bc_batch_size,
+                    "warm_start_micro_batch_size": bc_micro_batch_size,
+                    "warm_start_temperature": bc_temperature,
+                    "benchmark": benchmark_label,
+                    "config_path": str(Path(args.config).resolve()),
+                    "dataset_source": dataset_source,
+                    "initial_checkpoint_dir": args.checkpoint_dir,
+                },
+            )
 
     for iteration in range(1, training_cfg.outer_iterations + 1):
         step_metrics = trainer.train_outer_step(replay_buffer)
@@ -178,6 +278,7 @@ def main() -> None:
                     "benchmark": benchmark_label,
                     "config_path": str(Path(args.config).resolve()),
                     "dataset_source": dataset_source,
+                    "initial_checkpoint_dir": args.checkpoint_dir,
                 },
             )
 
@@ -188,6 +289,7 @@ def main() -> None:
             "benchmark": benchmark_label,
             "config_path": str(Path(args.config).resolve()),
             "dataset_source": dataset_source,
+            "initial_checkpoint_dir": args.checkpoint_dir,
         },
     )
 

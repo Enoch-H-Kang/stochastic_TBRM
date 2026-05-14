@@ -141,6 +141,14 @@ class StochasticTBRMStepMetrics:
     replay_transitions: int
 
 
+@dataclass
+class BehaviorCloningStepMetrics:
+    loss: float
+    accuracy: float
+    selected_action_probability: float
+    replay_transitions: int
+
+
 class TrajectoryReplayBuffer:
     """Short rolling buffer over recent UserGym trajectories and transitions."""
 
@@ -355,6 +363,51 @@ class StochasticTBRMModel(nn.Module):
             dim=0,
         )
         return q_values.masked_fill(~masks, torch.finfo(q_values.dtype).min)
+
+    def resize_action_heads(
+        self,
+        num_actions: int,
+        *,
+        initialize_new_from: int | None = None,
+    ) -> None:
+        """Resize Q/xi heads while preserving existing action rows."""
+
+        if num_actions == self.num_actions:
+            return
+        if num_actions < self.num_actions:
+            raise ValueError(
+                f"Cannot shrink action heads from {self.num_actions} to {num_actions}."
+            )
+
+        old_num_actions = self.num_actions
+        old_q_head = self.q_head
+        old_xi_head = self.xi_head
+        hidden_size = old_q_head.in_features
+        device = old_q_head.weight.device
+        dtype = old_q_head.weight.dtype
+
+        new_q_head = nn.Linear(hidden_size, num_actions).to(device=device, dtype=dtype)
+        new_xi_head = nn.Linear(hidden_size, num_actions).to(device=device, dtype=dtype)
+        with torch.no_grad():
+            new_q_head.weight[:old_num_actions].copy_(old_q_head.weight)
+            new_q_head.bias[:old_num_actions].copy_(old_q_head.bias)
+            new_xi_head.weight[:old_num_actions].copy_(old_xi_head.weight)
+            new_xi_head.bias[:old_num_actions].copy_(old_xi_head.bias)
+            if initialize_new_from is not None:
+                source = int(initialize_new_from)
+                if not 0 <= source < old_num_actions:
+                    raise ValueError(
+                        f"initialize_new_from={source} is outside old action head size {old_num_actions}."
+                    )
+                for index in range(old_num_actions, num_actions):
+                    new_q_head.weight[index].copy_(old_q_head.weight[source])
+                    new_q_head.bias[index].copy_(old_q_head.bias[source])
+                    new_xi_head.weight[index].copy_(old_xi_head.weight[source])
+                    new_xi_head.bias[index].copy_(old_xi_head.bias[source])
+
+        self.q_head = new_q_head
+        self.xi_head = new_xi_head
+        self.num_actions = num_actions
 
     def save_checkpoint(self, output_dir: str | Path, metadata: dict[str, Any] | None = None) -> None:
         output_path = Path(output_dir)
@@ -711,6 +764,65 @@ class StochasticTBRMTrainer:
             xi_loss=xi_loss_value,
             trajectory_loss=trajectory_loss_value,
             replay_trajectories=len(replay_buffer),
+            replay_transitions=replay_buffer.num_transitions,
+        )
+
+    def train_behavior_cloning_step(
+        self,
+        replay_buffer: TrajectoryReplayBuffer,
+        *,
+        batch_size: int,
+        micro_batch_size: int | None = None,
+        temperature: float = 1.0,
+    ) -> BehaviorCloningStepMetrics:
+        if replay_buffer.num_transitions == 0:
+            raise ValueError("Replay buffer must contain transitions for behavior cloning.")
+
+        transition_batch = replay_buffer.sample_transitions(batch_size)
+        micro_batch_size = micro_batch_size or batch_size
+        micro_batch_size = max(1, min(int(micro_batch_size), batch_size))
+        self.q_optimizer.zero_grad(set_to_none=True)
+
+        weighted_loss = 0.0
+        correct = 0.0
+        selected_probability_sum = 0.0
+        total = 0
+        for start in range(0, len(transition_batch), micro_batch_size):
+            micro_batch = transition_batch[start : start + micro_batch_size]
+            state_texts = [transition.state_text for transition in micro_batch]
+            valid_action_ids_batch = [
+                transition.valid_action_ids for transition in micro_batch
+            ]
+            action_ids = torch.tensor(
+                [transition.action_id for transition in micro_batch],
+                dtype=torch.long,
+                device=self.model.device,
+            )
+
+            logits = self.model.macro_action_logits(
+                state_texts,
+                valid_action_ids_batch,
+                temperature=temperature,
+            )
+            loss = F.cross_entropy(logits.float(), action_ids)
+            scale = len(micro_batch) / max(1, len(transition_batch))
+            (loss * scale).backward()
+
+            with torch.no_grad():
+                probabilities = torch.softmax(logits.float(), dim=-1)
+                selected_probs = probabilities.gather(1, action_ids.view(-1, 1)).squeeze(1)
+                predictions = torch.argmax(logits, dim=-1)
+                weighted_loss += float(loss.detach().cpu()) * len(micro_batch)
+                correct += float((predictions == action_ids).float().sum().detach().cpu())
+                selected_probability_sum += float(selected_probs.sum().detach().cpu())
+                total += len(micro_batch)
+
+        self.q_optimizer.step()
+
+        return BehaviorCloningStepMetrics(
+            loss=weighted_loss / max(1, total),
+            accuracy=correct / max(1, total),
+            selected_action_probability=selected_probability_sum / max(1, total),
             replay_transitions=replay_buffer.num_transitions,
         )
 

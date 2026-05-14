@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import random
 from typing import Any
@@ -72,6 +73,24 @@ def set_global_seed(seed: int | None) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def maybe_configure_attention_backend(config: dict[str, Any]) -> None:
+    backend = str(
+        os.environ.get("TBRM_ATTENTION_BACKEND")
+        or config.get("runtime", {}).get("attention_backend", "")
+    ).strip().lower()
+    if backend not in {"math", "eager"}:
+        return
+    if not torch.cuda.is_available():
+        return
+    torch.backends.cuda.enable_math_sdp(True)
+    if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+        torch.backends.cuda.enable_flash_sdp(False)
+    if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+    if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+        torch.backends.cuda.enable_cudnn_sdp(False)
+
+
 def build_model_from_config(config: dict[str, Any], *, checkpoint_dir: str | Path | None = None) -> StochasticTBRMModel:
     model_cfg = deepcopy(config.get("model", {}))
     dtype = parse_torch_dtype(model_cfg.pop("torch_dtype", None))
@@ -86,6 +105,8 @@ def build_model_from_config(config: dict[str, Any], *, checkpoint_dir: str | Pat
     model_cfg.pop("lora_bias", None)
     model_cfg.pop("lora_target_modules", None)
     model_cfg.pop("lora_task_type", None)
+    model_cfg.pop("resize_action_heads_to_universal", None)
+    model_cfg.pop("initialize_new_actions_from", None)
 
     if checkpoint_dir is not None:
         model = StochasticTBRMModel.from_checkpoint(

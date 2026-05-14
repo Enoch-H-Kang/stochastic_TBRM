@@ -11,12 +11,12 @@ The intended DMPO experiment uses:
 
 - Q/xi backbone: `Skywork/Skywork-Reward-V2-Llama-3.1-8B`
 - Macro policy: `softmax(Q(h, a))` over benchmark-specific macro actions
-- Micro policy for online evaluation: `Qwen/Qwen3-4B-Instruct-2507`
+- Micro policy for online evaluation/smoke rollout: `Qwen/Qwen3.5-4B`
 
 The stochastic TBRM model is not the micro-action language agent. It learns
 `Q` and `xi` over a finite macro-action space. Offline training uses DMPO SFT
 expert trajectories. Online evaluation lets the critic choose a macro action
-and lets Qwen3-4B generate the concrete ReAct `Thought:` and `Action:` text.
+and lets Qwen3.5-4B generate the concrete ReAct `Thought:` and `Action:` text.
 
 ## Current DMPO Status
 
@@ -332,6 +332,52 @@ The summary is written to:
 <run_dir>/final_checkpoint/offline_eval/summary.json
 ```
 
+## Standalone Macro-To-Qwen3.5 Smoke
+
+This validates the core stochastic-TBRM control flow without the DMPO simulator:
+
+1. load a trained stochastic-TBRM checkpoint;
+2. compute `Q(h, a)` over the valid macro-action set;
+3. select the macro action using `softmax(Q / temperature)` or argmax;
+4. send the state plus selected macro-action rule to a Qwen3.5 micro policy.
+
+The recommended serving boundary is an OpenAI-compatible Qwen3.5 endpoint. This
+keeps the TBRM training environment stable, while the Qwen3.5 serving
+environment can use the newer model/runtime stack it needs.
+
+Serve Qwen3.5 from a separate environment with a Qwen3.5-compatible vLLM build:
+
+```bash
+# Example serving environment. Keep this separate from the TBRM training venv.
+uv venv .venv-qwen35-serving
+source .venv-qwen35-serving/bin/activate
+uv pip install vllm --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly
+
+GENERATOR_MODEL="Qwen/Qwen3.5-4B" \
+MAX_MODEL_LEN=32768 \
+scripts/serve_qwen35_vllm.sh
+```
+
+Then run macro selection plus micro generation from the TBRM environment:
+
+```bash
+export OPENAI_BASE_URL="http://localhost:8000/v1"
+export OPENAI_API_KEY="EMPTY"
+
+PYTHONPATH="$TBRM_ROOT/src" \
+HF_HOME="$TBRM_ROOT/.cache/huggingface" \
+HF_HUB_CACHE="$TBRM_ROOT/.cache/huggingface/hub" \
+.venv/bin/python -m tbrm_alignment.macro_qwen_rollout \
+  --config "$TBRM_ROOT/configs/dmpo/local/quick_skywork_webshop.yaml" \
+  --checkpoint-dir "$TBRM_ROOT/runs/quick_skywork_reward_v2_llama3_1_8b_stochastic_tbrm_dmpo_webshop/final_checkpoint" \
+  --output-file "$TBRM_ROOT/runs/quick_skywork_reward_v2_llama3_1_8b_stochastic_tbrm_dmpo_webshop/macro_qwen35.jsonl" \
+  --max-examples 5 \
+  --selection head
+```
+
+Use `--dry-run` to verify checkpoint loading, macro-action probabilities, and
+prompt construction without calling a Qwen server.
+
 ## Online DMPO Benchmark Evaluation
 
 Online evaluation requires the full DMPO simulator assets, not just the SFT JSON
@@ -452,7 +498,7 @@ separate online-eval environment is the lower-risk option.
 Use these commands after full Q/xi training and simulator setup:
 
 ```bash
-export GENERATOR_MODEL="${GENERATOR_MODEL:-Qwen/Qwen3-4B-Instruct-2507}"
+export GENERATOR_MODEL="${GENERATOR_MODEL:-Qwen/Qwen3.5-4B}"
 export PYTHONPATH="$TBRM_ROOT/src:$TBRM_ROOT/benchmark_deps/DMPO:$TBRM_ROOT/benchmark_deps/DMPO/envs/webshop/src"
 
 run_dmpo_online_eval() {
@@ -480,8 +526,12 @@ run_dmpo_online_eval alfworld dev 140
 run_dmpo_online_eval alfworld test 134
 ```
 
-For a deterministic macro-action run, pass `--argmax-macro-action` to
-`eval_dmpo_benchmark`.
+By default, `eval_dmpo_benchmark` now uses the clean WebShop setup selected in
+the ablation: deterministic `argmax Q` macro actions, fine WebShop macros,
+augmented critic state, and no structured product or option scorer. To restore
+the older sampled/structured settings, pass overrides such as
+`--no-argmax-macro-action`, `--webshop-product-scorer structured`, or
+`--webshop-option-scorer structured`.
 
 ## Seeds And Reporting
 
