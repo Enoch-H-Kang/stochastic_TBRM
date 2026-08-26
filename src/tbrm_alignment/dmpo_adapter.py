@@ -25,6 +25,7 @@ from .dmpo_state_features import (
     alfworld_facts,
     available_dmpo_macro_actions,
     candidate_conditioned_dmpo_state_text,
+    canonical_dmpo_history,
     scienceworld_facts,
 )
 from .stochastic_tbrm import TrajectoryExample, TurnTransition
@@ -48,6 +49,7 @@ class DMPODatasetConfig:
     state_features: tuple[str, ...] = ()
     mask_unavailable_actions: bool = False
     candidate_conditioned_q: bool = False
+    history_window_messages: int | None = None
 
 
 def dmpo_config_from_dict(data: dict[str, Any]) -> DMPODatasetConfig:
@@ -77,6 +79,7 @@ def dmpo_config_from_dict(data: dict[str, Any]) -> DMPODatasetConfig:
         state_features=_parse_feature_tuple(data.get("state_features")),
         mask_unavailable_actions=bool(data.get("mask_unavailable_actions", False)),
         candidate_conditioned_q=bool(data.get("candidate_conditioned_q", False)),
+        history_window_messages=_optional_int(data.get("history_window_messages")),
     )
 
 
@@ -121,6 +124,10 @@ def _trajectories_from_sft_records(
                 task_id=task_id,
                 label=label,
                 source="sft",
+                source_metadata={
+                    "source_record_id": record.get("id"),
+                    "source_game_file": record.get("game_file"),
+                },
             )
         )
     return trajectories
@@ -149,6 +156,7 @@ def _trajectories_from_preference_records(
                 task_id=task_id,
                 label=config.chosen_label,
                 source="preference_chosen",
+                source_metadata=None,
             )
         )
         trajectories.append(
@@ -159,6 +167,7 @@ def _trajectories_from_preference_records(
                 task_id=task_id,
                 label=config.rejected_label,
                 source="preference_rejected",
+                source_metadata=None,
             )
         )
     return trajectories
@@ -172,6 +181,7 @@ def _trajectory_from_conversations(
     task_id: str,
     label: float,
     source: str,
+    source_metadata: dict[str, Any] | None = None,
 ) -> TrajectoryExample:
     schema = benchmark_action_schema(config.benchmark_name)
     valid_actions = benchmark_valid_actions(config.benchmark_name)
@@ -213,6 +223,7 @@ def _trajectory_from_conversations(
             valid_actions=valid_actions,
             history=history,
             state_features=config.state_features,
+            history_window_messages=config.history_window_messages,
         )
         next_history = [*history, {"role": "assistant", "content": content}]
         done = True
@@ -232,6 +243,7 @@ def _trajectory_from_conversations(
             valid_actions=valid_actions,
             history=next_history,
             state_features=config.state_features,
+            history_window_messages=config.history_window_messages,
         )
         transition_valid_actions = valid_actions
         next_valid_actions = valid_actions
@@ -278,6 +290,11 @@ def _trajectory_from_conversations(
                     "command": command,
                     "source": source,
                     "message_index": message_index,
+                    **{
+                        key: value
+                        for key, value in (source_metadata or {}).items()
+                        if value is not None
+                    },
                 },
             )
         )
@@ -463,6 +480,12 @@ def _phase_alfworld_macro_action(
     if refined_action == MacroAction.GO_TO_SEARCH:
         return MacroAction.AW_SEARCH
     if refined_action == MacroAction.OPEN_CURRENT:
+        if target_held:
+            return (
+                MacroAction.AW_TRANSFORM
+                if pending_transformations
+                else MacroAction.AW_PLACE
+            )
         current = facts.current_receptacle
         if current and _entity_matches_any(current, facts.target_object_locations):
             return MacroAction.AW_RETRIEVE
@@ -470,6 +493,12 @@ def _phase_alfworld_macro_action(
     if refined_action in {MacroAction.GO_TO_OBJECT, MacroAction.TAKE_TARGET}:
         return MacroAction.AW_RETRIEVE
     if refined_action == MacroAction.GO_TO_TARGET:
+        # A receptacle can share the task's destination type before the target
+        # object has ever been found.  Navigating among those receptacles is
+        # still search, not placement; otherwise expert search detours teach
+        # the phase critic to place while it has nothing to place.
+        if not target_held and not facts.target_object_locations:
+            return MacroAction.AW_SEARCH
         return MacroAction.AW_TRANSFORM if target_held and pending_transformations else MacroAction.AW_PLACE
     if refined_action in {MacroAction.PUT_TARGET, MacroAction.PUT}:
         return MacroAction.AW_PLACE
@@ -484,6 +513,12 @@ def _phase_alfworld_macro_action(
         MacroAction.TOGGLE,
         MacroAction.USE,
     }:
+        return MacroAction.AW_TRANSFORM
+    if (
+        refined_action in {MacroAction.LOOK, MacroAction.LOOK_AT, MacroAction.EXAMINE}
+        and target_held
+        and "toggle" in facts.required_transformations
+    ):
         return MacroAction.AW_TRANSFORM
     if refined_action in {MacroAction.GO_TO, MacroAction.OPEN, MacroAction.TAKE}:
         return MacroAction.AW_RETRIEVE
@@ -627,9 +662,15 @@ def _render_state(
     valid_actions: Iterable[MacroAction],
     history: list[dict[str, str]],
     state_features: Iterable[str] = (),
+    history_window_messages: int | None = None,
 ) -> str:
+    canonical_history = canonical_dmpo_history(history)
+    rendered_history = canonical_dmpo_history(
+        history,
+        recent_messages=history_window_messages,
+    )
     history_text = "\n\n".join(
-        f"{item['role'].upper()}:\n{item['content']}" for item in history
+        f"{item['role'].upper()}:\n{item['content']}" for item in rendered_history
     )
     sections = [
         ("Benchmark", _display_benchmark(benchmark_name)),
@@ -644,6 +685,7 @@ def _render_state(
             benchmark_name,
             state_text,
             features=state_features,
+            history=canonical_history,
         )
     return state_text
 

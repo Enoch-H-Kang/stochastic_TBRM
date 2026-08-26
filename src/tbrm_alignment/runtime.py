@@ -91,14 +91,21 @@ def maybe_configure_attention_backend(config: dict[str, Any]) -> None:
         torch.backends.cuda.enable_cudnn_sdp(False)
 
 
-def build_model_from_config(config: dict[str, Any], *, checkpoint_dir: str | Path | None = None) -> StochasticTBRMModel:
+def build_model_from_config(
+    config: dict[str, Any],
+    *,
+    checkpoint_dir: str | Path | None = None,
+    checkpoint_is_trainable: bool = False,
+) -> StochasticTBRMModel:
     model_cfg = deepcopy(config.get("model", {}))
     dtype = parse_torch_dtype(model_cfg.pop("torch_dtype", None))
     device_map = parse_device_map(model_cfg.pop("device_map", None))
     trust_remote_code = bool(model_cfg.pop("trust_remote_code", True))
+    base_model_revision = model_cfg.pop("base_model_revision", None)
     # Training-time wrapper flags belong to later setup stages, not HF model loading.
     model_cfg.pop("gradient_checkpointing", None)
     model_cfg.pop("use_lora", None)
+    model_cfg.pop("freeze_backbone", None)
     model_cfg.pop("lora_r", None)
     model_cfg.pop("lora_alpha", None)
     model_cfg.pop("lora_dropout", None)
@@ -114,9 +121,13 @@ def build_model_from_config(config: dict[str, Any], *, checkpoint_dir: str | Pat
             torch_dtype=dtype,
             device_map=device_map,
             trust_remote_code=trust_remote_code,
+            base_model_revision=base_model_revision,
+            is_trainable=checkpoint_is_trainable,
         )
     else:
         model_name = model_cfg.pop("name")
+        if base_model_revision is not None:
+            model_cfg["revision"] = base_model_revision
         max_state_length = int(
             config.get("training", {}).get(
                 "max_state_length",
@@ -175,6 +186,15 @@ def maybe_apply_lora(model: StochasticTBRMModel, config: dict[str, Any]) -> None
     model.backbone = get_peft_model(model.backbone, lora_config)
 
 
+def maybe_freeze_backbone(model: StochasticTBRMModel, config: dict[str, Any]) -> None:
+    """Freeze the shared transformer for a train-only-the-heads ablation."""
+
+    if not config.get("model", {}).get("freeze_backbone", False):
+        return
+    for parameter in model.backbone.parameters():
+        parameter.requires_grad_(False)
+
+
 def maybe_enable_gradient_checkpointing(model: StochasticTBRMModel, config: dict[str, Any]) -> None:
     if not config.get("model", {}).get("gradient_checkpointing", False):
         return
@@ -211,6 +231,18 @@ def build_training_config(config: dict[str, Any]) -> StochasticTBRMConfig:
         outer_iterations=int(training_cfg.get("outer_iterations", 760)),
         aux_updates_per_step=int(training_cfg.get("aux_updates_per_step", 20)),
         trajectory_batch_size=int(training_cfg.get("trajectory_batch_size", 8)),
+        trajectory_micro_batch_size=int(
+            training_cfg.get("trajectory_micro_batch_size", 1)
+        ),
+        trajectory_eval_batch_size=int(
+            training_cfg.get("trajectory_eval_batch_size", 64)
+        ),
+        balance_trajectory_outcomes=bool(
+            training_cfg.get("balance_trajectory_outcomes", False)
+        ),
+        trajectory_failure_fraction=float(
+            training_cfg.get("trajectory_failure_fraction", 0.5)
+        ),
         transition_batch_size=int(training_cfg.get("transition_batch_size", 64)),
         replay_buffer_size=int(training_cfg.get("replay_buffer_size", 512)),
         learning_rate_q=float(training_cfg.get("learning_rate_q", 2.0e-6)),

@@ -4,7 +4,11 @@ set -euo pipefail
 ROOT="/home/ehwkang/TBRM"
 VENV="${ROOT}/.venv-userrl"
 export PYTHONPATH="${ROOT}/src"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-}"
+VISIBLE_GPUS="${CUDA_VISIBLE_DEVICES:-}"
+if [[ "${VISIBLE_GPUS}" != "0" && "${VISIBLE_GPUS}" != "1" && "${VISIBLE_GPUS}" != "0,1" ]]; then
+  echo "Set CUDA_VISIBLE_DEVICES explicitly to 0, 1, or 0,1; physical GPU 2 is forbidden." >&2
+  exit 2
+fi
 export HF_HOME="${HF_HOME:-/mnt/sdb1/ehwkang/huggingface}"
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME}/hub}"
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-${HF_HUB_CACHE}}"

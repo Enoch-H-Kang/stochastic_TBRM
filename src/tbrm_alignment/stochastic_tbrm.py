@@ -122,6 +122,10 @@ class StochasticTBRMConfig:
     outer_iterations: int = 760
     aux_updates_per_step: int = 20
     trajectory_batch_size: int = 8
+    trajectory_micro_batch_size: int = 1
+    trajectory_eval_batch_size: int = 64
+    balance_trajectory_outcomes: bool = False
+    trajectory_failure_fraction: float = 0.5
     transition_batch_size: int = 64
     replay_buffer_size: int = 512
     learning_rate_q: float = 2.0e-6
@@ -139,6 +143,8 @@ class StochasticTBRMStepMetrics:
     trajectory_loss: float
     replay_trajectories: int
     replay_transitions: int
+    trajectory_successes: int
+    trajectory_failures: int
 
 
 @dataclass
@@ -182,6 +188,28 @@ class TrajectoryReplayBuffer:
 
     def sample_trajectories(self, batch_size: int) -> list[TrajectoryExample]:
         return _sample_with_replacement(list(self._trajectories), batch_size)
+
+    def sample_trajectories_by_outcome(
+        self,
+        batch_size: int,
+        *,
+        failure_fraction: float = 0.5,
+    ) -> list[TrajectoryExample]:
+        """Sample a class-balanced batch when both success outcomes exist."""
+
+        if not 0.0 <= failure_fraction <= 1.0:
+            raise ValueError("failure_fraction must be in [0, 1]")
+        trajectories = list(self._trajectories)
+        successful = [trajectory for trajectory in trajectories if trajectory.success]
+        failed = [trajectory for trajectory in trajectories if not trajectory.success]
+        if not successful or not failed:
+            return _sample_with_replacement(trajectories, batch_size)
+        failure_count = min(batch_size, max(0, round(batch_size * failure_fraction)))
+        success_count = batch_size - failure_count
+        batch = _sample_with_replacement(failed, failure_count)
+        batch.extend(_sample_with_replacement(successful, success_count))
+        random.shuffle(batch)
+        return batch
 
     def sample_transitions(self, batch_size: int) -> list[TurnTransition]:
         return _sample_with_replacement(list(self._transitions), batch_size)
@@ -243,7 +271,10 @@ class StochasticTBRMModel(nn.Module):
             AutoTokenizer,
         )
 
-        tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=trust_remote_code)
+        tokenizer_kwargs: dict[str, Any] = {"trust_remote_code": trust_remote_code}
+        if extra_model_kwargs.get("revision") is not None:
+            tokenizer_kwargs["revision"] = extra_model_kwargs["revision"]
+        tokenizer = AutoTokenizer.from_pretrained(model_name, **tokenizer_kwargs)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
 
@@ -451,6 +482,8 @@ class StochasticTBRMModel(nn.Module):
         torch_dtype: torch.dtype | str | None = None,
         device_map: str | dict[str, Any] | None = None,
         trust_remote_code: bool = True,
+        base_model_revision: str | None = None,
+        is_trainable: bool = False,
     ) -> "StochasticTBRMModel":
         from transformers import AutoModel, AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 
@@ -477,17 +510,31 @@ class StochasticTBRMModel(nn.Module):
 
         if (backbone_dir / "adapter_config.json").exists():
             from peft import (
-                AutoPeftModelForCausalLM,
-                AutoPeftModelForFeatureExtraction,
-                AutoPeftModelForSequenceClassification,
+                PeftModelForCausalLM,
+                PeftModelForFeatureExtraction,
+                PeftModelForSequenceClassification,
             )
 
+            with (backbone_dir / "adapter_config.json").open(encoding="utf-8") as handle:
+                adapter_config = json.load(handle)
+            base_model_name = adapter_config["base_model_name_or_path"]
+            if base_model_revision is not None:
+                model_kwargs["revision"] = base_model_revision
             if backbone_loader == "sequence_classification":
-                backbone = AutoPeftModelForSequenceClassification.from_pretrained(backbone_dir, **model_kwargs)
+                base_model = AutoModelForSequenceClassification.from_pretrained(base_model_name, **model_kwargs)
+                backbone = PeftModelForSequenceClassification.from_pretrained(
+                    base_model, backbone_dir, is_trainable=is_trainable
+                )
             elif backbone_loader == "auto_model":
-                backbone = AutoPeftModelForFeatureExtraction.from_pretrained(backbone_dir, **model_kwargs)
+                base_model = AutoModel.from_pretrained(base_model_name, **model_kwargs)
+                backbone = PeftModelForFeatureExtraction.from_pretrained(
+                    base_model, backbone_dir, is_trainable=is_trainable
+                )
             else:
-                backbone = AutoPeftModelForCausalLM.from_pretrained(backbone_dir, **model_kwargs)
+                base_model = AutoModelForCausalLM.from_pretrained(base_model_name, **model_kwargs)
+                backbone = PeftModelForCausalLM.from_pretrained(
+                    base_model, backbone_dir, is_trainable=is_trainable
+                )
         else:
             if backbone_loader == "sequence_classification":
                 backbone = AutoModelForSequenceClassification.from_pretrained(backbone_dir, **model_kwargs)
@@ -496,7 +543,16 @@ class StochasticTBRMModel(nn.Module):
             else:
                 backbone = AutoModelForCausalLM.from_pretrained(backbone_dir, **model_kwargs)
 
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, trust_remote_code=trust_remote_code)
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, trust_remote_code=trust_remote_code)
+        except ValueError as exc:
+            # Transformers 4.57 saves some fast tokenizers with the generic
+            # `TokenizersBackend` class name, which AutoTokenizer cannot resolve.
+            if "Tokenizer class TokenizersBackend" not in str(exc):
+                raise
+            from transformers import PreTrainedTokenizerFast
+
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(tokenizer_dir)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
 
@@ -640,23 +696,43 @@ def backward_trajectory_regression_loss(
     *,
     gamma: float,
     scale: float = 1.0,
+    micro_batch_size: int = 1,
+    eval_batch_size: int = 64,
 ) -> float | None:
     transitions = trajectory.transitions
     if not transitions:
         return None
 
+    micro_batch_size = max(1, int(micro_batch_size))
+    eval_batch_size = max(1, int(eval_batch_size))
+    state_texts = [transition.state_text for transition in transitions]
+    action_ids = torch.tensor(
+        [transition.action_id for transition in transitions],
+        dtype=torch.long,
+        device=model.device,
+    )
+    discounts = gamma ** torch.arange(
+        len(transitions),
+        dtype=torch.float32,
+        device=model.device,
+    )
+
     with torch.no_grad():
-        induced_return = torch.zeros((), device=model.device)
-        for index, transition in enumerate(transitions):
-            action_id = torch.tensor([transition.action_id], dtype=torch.long, device=model.device)
-            q_value = model.selected_q_values([transition.state_text], action_id).squeeze(0)
-            xi_value = model.selected_xi_values(
-                [transition.state_text],
-                action_id,
+        induced_return = torch.zeros((), dtype=torch.float32, device=model.device)
+        for start in range(0, len(transitions), eval_batch_size):
+            stop = min(start + eval_batch_size, len(transitions))
+            batch_states = state_texts[start:stop]
+            batch_action_ids = action_ids[start:stop]
+            q_values = model.selected_q_values(batch_states, batch_action_ids)
+            xi_values = model.selected_xi_values(
+                batch_states,
+                batch_action_ids,
                 detach_encoder=True,
-            ).squeeze(0)
-            discount = gamma ** index
-            induced_return = induced_return + discount * (q_value - gamma * xi_value)
+            )
+            contributions = q_values.float() - gamma * xi_values.float()
+            induced_return = induced_return + torch.sum(
+                discounts[start:stop] * contributions
+            )
 
         target = torch.tensor(
             trajectory.trajectory_label,
@@ -668,11 +744,14 @@ def backward_trajectory_regression_loss(
 
     # The surrogate has the same first-order gradient as the full squared
     # trajectory loss while allowing each state forward graph to be freed.
-    for index, transition in enumerate(transitions):
-        action_id = torch.tensor([transition.action_id], dtype=torch.long, device=model.device)
-        q_value = model.selected_q_values([transition.state_text], action_id).squeeze(0)
-        coefficient = 2.0 * scale * (gamma ** index) * error.detach()
-        (coefficient * q_value).backward()
+    for start in range(0, len(transitions), micro_batch_size):
+        stop = min(start + micro_batch_size, len(transitions))
+        q_values = model.selected_q_values(
+            state_texts[start:stop],
+            action_ids[start:stop],
+        )
+        coefficients = 2.0 * scale * discounts[start:stop] * error.detach()
+        torch.sum(coefficients * q_values.float()).backward()
 
     return loss_value
 
@@ -695,6 +774,16 @@ class StochasticTBRMTrainer:
             learning_rate=config.learning_rate_xi,
             weight_decay=config.weight_decay,
         )
+
+    def optimizer_state_dict(self) -> dict[str, Any]:
+        return {
+            "q_optimizer": self.q_optimizer.state_dict(),
+            "xi_optimizer": self.xi_optimizer.state_dict(),
+        }
+
+    def load_optimizer_state_dict(self, state: dict[str, Any]) -> None:
+        self.q_optimizer.load_state_dict(state["q_optimizer"])
+        self.xi_optimizer.load_state_dict(state["xi_optimizer"])
 
     @staticmethod
     def _build_optimizer(
@@ -742,7 +831,15 @@ class StochasticTBRMTrainer:
             xi_loss_value = float(xi_loss.detach().cpu())
 
         self.q_optimizer.zero_grad(set_to_none=True)
-        trajectory_batch = replay_buffer.sample_trajectories(self.config.trajectory_batch_size)
+        if self.config.balance_trajectory_outcomes:
+            trajectory_batch = replay_buffer.sample_trajectories_by_outcome(
+                self.config.trajectory_batch_size,
+                failure_fraction=self.config.trajectory_failure_fraction,
+            )
+        else:
+            trajectory_batch = replay_buffer.sample_trajectories(
+                self.config.trajectory_batch_size
+            )
         trajectory_loss_values: list[float] = []
         for trajectory in trajectory_batch:
             loss_value = backward_trajectory_regression_loss(
@@ -750,6 +847,8 @@ class StochasticTBRMTrainer:
                 trajectory,
                 gamma=self.config.gamma,
                 scale=1.0 / max(1, len(trajectory_batch)),
+                micro_batch_size=self.config.trajectory_micro_batch_size,
+                eval_batch_size=self.config.trajectory_eval_batch_size,
             )
             if loss_value is not None:
                 trajectory_loss_values.append(loss_value)
@@ -765,6 +864,12 @@ class StochasticTBRMTrainer:
             trajectory_loss=trajectory_loss_value,
             replay_trajectories=len(replay_buffer),
             replay_transitions=replay_buffer.num_transitions,
+            trajectory_successes=sum(
+                trajectory.success for trajectory in trajectory_batch
+            ),
+            trajectory_failures=sum(
+                not trajectory.success for trajectory in trajectory_batch
+            ),
         )
 
     def train_behavior_cloning_step(

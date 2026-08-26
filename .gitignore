@@ -20,11 +20,16 @@
 !src/tbrm_alignment/__init__.py
 !src/tbrm_alignment/action_schema.py
 !src/tbrm_alignment/dmpo_adapter.py
+!src/tbrm_alignment/dmpo_state_features.py
+!src/tbrm_alignment/environment_actions.py
 !src/tbrm_alignment/eval_dmpo_benchmark.py
 !src/tbrm_alignment/eval_qwen_dmpo_baseline.py
 !src/tbrm_alignment/eval_offline_stochastic_tbrm.py
 !src/tbrm_alignment/macro_qwen_rollout.py
 !src/tbrm_alignment/offline_data.py
+!src/tbrm_alignment/paired_eval.py
+!src/tbrm_alignment/prepare_outcome_diverse_replay.py
+!src/tbrm_alignment/prepare_dmpo_expert_replay.py
 !src/tbrm_alignment/policy.py
 !src/tbrm_alignment/prepare_dmpo_offline_tbrm.py
 !src/tbrm_alignment/prepare_dmpo_preferences.py
@@ -34,6 +39,10 @@
 !src/tbrm_alignment/train_offline_stochastic_tbrm.py
 !src/tbrm_alignment/train_qwen_dmpo.py
 !src/tbrm_alignment/usergym_adapter.py
+
+# Focused CPU regression tests for benchmark state construction.
+!tests/
+!tests/*.py
 
 # DMPO configs.
 !configs/
@@ -45,6 +54,9 @@
 !configs/dmpo/smoke_alfworld.yaml
 !configs/dmpo/smoke_scienceworld.yaml
 !configs/dmpo/smoke_webshop.yaml
+!configs/agent_benchmarks/
+!configs/agent_benchmarks/scienceworld.yaml
+!configs/agent_benchmarks/alfworld.yaml
 
 # DMPO-only launch scripts.
 !scripts/
@@ -52,6 +64,18 @@
 !scripts/eval_skywork_reward_v2_stochastic_tbrm_dmpo_benchmark.sh
 !scripts/run_skywork_reward_v2_stochastic_tbrm_dmpo.sh
 !scripts/run_full2000_train_then_eval_local.sh
+!scripts/setup_agent_benchmarks.sh
+!scripts/check_agent_benchmarks.py
+!scripts/audit_scienceworld_expert_replay.py
+!scripts/audit_alfworld_phase_coverage.py
+!scripts/build_outcome_diverse_replay.sh
+!scripts/collect_train_outcome_rollouts.sh
+!scripts/train_publishable_agent_benchmark.sh
+!scripts/run_agent_benchmark.sh
+!scripts/run_phase_agent_benchmark.sh
+!scripts/validate_paired_agent_eval.py
+!scripts/validate_publishable_phase_setup.py
+!scripts/serve_agent_generator.sh
 !scripts/serve_qwen35_transformers_openai.py
 !scripts/serve_qwen35_vllm.sh
 !scripts/smoke_run_dmpo_stochastic_tbrm.sh
@@ -66,6 +90,7 @@ data/
 debug/
 docs/*
 !docs/ours.tex
+!docs/final_heldout_results.md
 evals/
 papers/
 results/

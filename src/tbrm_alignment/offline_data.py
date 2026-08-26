@@ -107,6 +107,26 @@ def write_trajectory_jsonl(
     return count
 
 
+def append_trajectory_jsonl(
+    path: str | Path,
+    trajectory: TrajectoryExample,
+) -> None:
+    """Append one completed trajectory and flush it to durable storage."""
+
+    output_path = Path(path).expanduser()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                trajectory_to_record(trajectory),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        handle.flush()
+
+
 def load_trajectory_jsonl(path: str | Path) -> list[TrajectoryExample]:
     input_path = Path(path).expanduser()
     trajectories: list[TrajectoryExample] = []

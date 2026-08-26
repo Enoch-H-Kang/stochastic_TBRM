@@ -839,17 +839,16 @@ The state $s_h$ is the rendered ReAct context at turn $h$, including the task in
 thought/action pairs, environment observations, and compact benchmark state features when available. The
 macro action $a_h$ is a benchmark-specific abstraction of the next environment command. WebShop uses a
 fine-grained action space that separates search, product clicks, option clicks, navigation clicks, and
-purchase actions. ScienceWorld uses environment verb classes such as \texttt{look}, \texttt{teleport},
-\texttt{focus}, \texttt{pick\_up}, \texttt{pour}, and \texttt{select}. ALFWorld uses target-aware household
-macros such as \texttt{go\_to\_search}, \texttt{take\_target}, \texttt{put\_target}, and
-\texttt{toggle\_target}. Appendix~\ref{app:experiment_details} lists the exact action spaces.
+purchase actions. ScienceWorld uses five task-phase actions---explore, target, collect, place, and
+operate---and ALFWorld uses search, retrieve, transform, place, and recover. Appendix~\ref{app:experiment_details}
+lists the exact action spaces.
 
 \paragraph{Training data.}
 Offline training starts from the DMPO SFT ReAct trajectories. Each assistant command is parsed into a
-macro-action label, while the full prefix before that command is treated as the state. WebShop retains
-the scalar trajectory score provided by the source data; ScienceWorld and ALFWorld use successful expert
-trajectories with terminal label $1$. Table~\ref{tab:dmpo_replay_stats} summarizes the replay data after
-this preprocessing.
+macro-action label, while the public ReAct prefix before that command is treated as the state. WebShop
+retains the scalar trajectory score provided by the source data. ScienceWorld and ALFWorld augment audited
+expert replay with train-only outcome rollouts, preserving both successes and failures and excluding held-out
+task identifiers. Table~\ref{tab:dmpo_replay_stats} summarizes the replay data after this preprocessing.
 
 \begin{table}[ht!]
 \centering
@@ -860,8 +859,8 @@ this preprocessing.
 Benchmark & Trajectories & Transitions & Avg. transitions & Avg. label \\
 \midrule
 WebShop & 1{,}824 & 7{,}103 & 3.89 & 0.830 \\
-ScienceWorld & 1{,}483 & 19{,}880 & 13.41 & 1.000 \\
-ALFWorld & 3{,}119 & 30{,}657 & 9.83 & 1.000 \\
+ScienceWorld & 1{,}813 & 26{,}004 & 14.34 & 0.881 \\
+ALFWorld & 3{,}247 & 35{,}160 & 10.83 & 0.971 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -898,19 +897,20 @@ structured product/option candidate selection.}
 Benchmark & Split & Episodes & Reward & Success & Steps & Reward & Success & Steps \\
 \midrule
 WebShop & test & 200 & 0.649 & 0.955 & 3.97 & \textbf{0.682} & \textbf{1.000} & 4.03 \\
-ScienceWorld & test & 211 & \textbf{0.411} & \textbf{0.422} & 30.66 & 0.323 & 0.389 & \textbf{25.93} \\
-ALFWorld & test & 134 & \textbf{0.575} & \textbf{0.575} & \textbf{25.37} & 0.470 & 0.470 & 26.04 \\
+ScienceWorld & test & 211 & \textbf{0.371} & 0.592 & 22.79 & 0.333 & \textbf{0.730} & \textbf{13.73} \\
+ALFWorld & test & 134 & 0.828 & 0.828 & 19.07 & \textbf{1.000} & \textbf{1.000} & \textbf{10.01} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Stochastic-TBRM improves over the DMPO-Qwen baseline on WebShop despite using no structured
-product/option scorer. On ScienceWorld and ALFWorld, DMPO remains stronger in reward and success rate.
-These two environments require longer-horizon object tracking and more precise concrete command grounding,
-which exposes the limits of a macro critic when the chosen macro still leaves many possible executable
-commands to the micro-policy. This pattern is consistent with our diagnosis that Stochastic-TBRM learns a
-useful high-level value signal, while performance in text-game environments is sensitive to the granularity
-of the state and macro-action interface.
+Stochastic-TBRM improves over the DMPO-Qwen baseline on all three benchmarks in held-out success rate.
+On ScienceWorld, success improves by 13.74 percentage points (paired bootstrap 95\% CI
+$[6.64,21.33]$), although the shaped-reward difference is $-0.0381$ and its confidence interval crosses
+zero; we therefore do not claim a ScienceWorld shaped-reward improvement. On ALFWorld, reward and success
+both improve by 17.16 points (95\% CI $[11.19,23.88]$), with 23 paired wins and no paired losses. The
+ScienceWorld and ALFWorld gains come from aligning the unchanged learned macro critic with phase-level state
+features and concrete commands derived solely from the environment's public command list or public text
+observations, rather than from privileged simulator state or held-out task-specific rules.
 
 
 
@@ -952,17 +952,11 @@ WebShop &
 \texttt{search}, \texttt{click\_product}, \texttt{click\_option},
 \texttt{click\_navigation}, \texttt{click\_info}, \texttt{buy} \\
 ScienceWorld &
-\texttt{open}, \texttt{close}, \texttt{activate}, \texttt{deactivate}, \texttt{connect},
-\texttt{disconnect}, \texttt{use}, \texttt{look}, \texttt{look\_at}, \texttt{examine},
-\texttt{read}, \texttt{move}, \texttt{pick\_up}, \texttt{take}, \texttt{put},
-\texttt{pour}, \texttt{mix}, \texttt{teleport}, \texttt{focus}, \texttt{wait},
-\texttt{drop}, \texttt{select} \\
+\texttt{sw\_explore}, \texttt{sw\_target}, \texttt{sw\_collect},
+\texttt{sw\_place}, \texttt{sw\_operate} \\
 ALFWorld &
-\texttt{go\_to\_search}, \texttt{go\_to\_object}, \texttt{go\_to\_target},
-\texttt{open\_current}, \texttt{take\_target}, \texttt{put\_target},
-\texttt{clean\_target}, \texttt{heat\_target}, \texttt{cool\_target},
-\texttt{toggle\_target}, \texttt{close}, \texttt{use}, \texttt{examine},
-\texttt{look}, \texttt{inventory}, \texttt{think} \\
+\texttt{aw\_search}, \texttt{aw\_retrieve}, \texttt{aw\_transform},
+\texttt{aw\_place}, \texttt{aw\_recover} \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -993,8 +987,8 @@ gives the benchmark-specific hyperparameters used for the reported runs.
 Benchmark & BC steps & TBRM iters. & LR($Q$) & LR($\xi$) & Replay cap. \\
 \midrule
 WebShop & 200 & 100 & $2{\times}10^{-5}$ & $5{\times}10^{-5}$ & 512 \\
-ScienceWorld & 100 & 2{,}000 & $5{\times}10^{-5}$ & $1{\times}10^{-4}$ & 512 \\
-ALFWorld & 100 & 10 & $2{\times}10^{-5}$ & $5{\times}10^{-5}$ & 512 \\
+ScienceWorld & 100 & 0 & $5{\times}10^{-5}$ & $1{\times}10^{-4}$ & 512 \\
+ALFWorld & 100 & 0 & $5{\times}10^{-5}$ & $1{\times}10^{-4}$ & 512 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -1002,17 +996,22 @@ ALFWorld & 100 & 10 & $2{\times}10^{-5}$ & $5{\times}10^{-5}$ & 512 \\
 \noindent Common hyperparameters are: discount $\gamma=0.8$, auxiliary updates per outer iteration $=4$,
 trajectory batch size $=8$, transition batch size $=64$, maximum state length $=2{,}048$ tokens, bf16
 training precision, and random seed $42$. Behavior-cloning warm starts fit the macro-action distribution
-with softmax cross entropy over the same action head before Stochastic-TBRM optimization begins.
+with softmax cross entropy over the same action head before Stochastic-TBRM optimization begins. We selected
+checkpoints using development performance only. For both ScienceWorld and ALFWorld, the 100-step warm-start
+checkpoint outperformed later stochastic-TBRM updates on the locked development criterion and was therefore
+fixed before test evaluation; Table~\ref{tab:tbrm_training_hparams} reports zero post-warm-start iterations
+for these selected checkpoints.
 
 \paragraph{Macro-to-micro online evaluation.}
 Online evaluation uses the saved Stochastic-TBRM checkpoint only to compute $Q(s,a)$ and $\xi(s,a)$.
-We select the valid macro action with largest $Q(s,a)$ and then call \texttt{Qwen/Qwen3.5-4B} with
-temperature $0$, top-$p=1$, and a 192-token generation budget. The generator is instructed to emit a
-ReAct-style \texttt{Thought:}/\texttt{Action:} response whose action is consistent with the selected macro.
-The benchmark environment executes the generated \texttt{Action:} line, and the next observation is appended
-to the history before the critic is queried again. WebShop evaluation disables action repair, learned click
-rankers, structured product scoring, and structured option scoring. ALFWorld uses unavailable-macro masks
-for refined actions; ScienceWorld and WebShop use benchmark-valid masks.
+We select the valid macro action with largest $Q(s,a)$. WebShop then calls
+\texttt{Qwen/Qwen3.5-4B} with temperature $0$, top-$p=1$, and a 192-token generation budget. ScienceWorld
+ranks commands exposed by the environment's public valid-command interface within the selected phase and
+uses a fixed budget of 128 commands. ALFWorld constructs at most eight executable candidates from only the
+public task text, observations, and confirmed action outcomes. The environment executes the selected command,
+and its public observation is appended before the critic is queried again. No interface reads hidden simulator
+state, answer keys, or held-out labels. WebShop evaluation disables action repair, learned click rankers,
+structured product scoring, and structured option scoring.
 
 \paragraph{DMPO-Qwen baseline.}
 The DMPO baseline uses \texttt{Qwen/Qwen3.5-4B} with LoRA adapters. For ScienceWorld and ALFWorld, we first

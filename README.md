@@ -18,6 +18,88 @@ The stochastic TBRM model is not the micro-action language agent. It learns
 expert trajectories. Online evaluation lets the critic choose a macro action
 and lets Qwen3.5-4B generate the concrete ReAct `Thought:` and `Action:` text.
 
+## Final matched held-out results
+
+The locked seed-42 test evaluations completed on all 211 ScienceWorld tasks
+and all 134 ALFWorld tasks. The paired validator confirmed identical ordered
+task IDs, base-model revision, greedy decoding, batching, command budgets, and
+public action interfaces; TBRM used the base Qwen generator and DMPO used its
+benchmark-specific LoRA adapter.
+
+| Benchmark | Episodes | DMPO reward | TBRM reward | DMPO success | TBRM success | Paired success delta (95% bootstrap CI) |
+|---|---:|---:|---:|---:|---:|---:|
+| ScienceWorld | 211 | 0.371 | 0.333 | 59.24% | **72.99%** | **+13.74 pp** (+6.64, +21.33) |
+| ALFWorld | 134 | 0.828 | **1.000** | 82.84% | **100.00%** | **+17.16 pp** (+11.19, +23.88) |
+
+ScienceWorld's success improvement is statistically separated from zero, but
+its shaped-reward difference is -0.0381 with a 95% CI that crosses zero. The
+claim is therefore a held-out success-rate win, not a ScienceWorld shaped-
+reward win. ALFWorld improves both reward and success with zero paired losses.
+Exact paths, hashes, contracts, checkpoint-selection rules, and paired counts
+are recorded in [`docs/final_heldout_results.md`](docs/final_heldout_results.md).
+
+## Reproduce the published ScienceWorld and ALFWorld evaluations
+
+The setup script creates `.venv-experiments`, installs the pinned runtime,
+downloads the published TBRM and DMPO-Qwen3.5 checkpoints at revision
+`be3161dd9c247d604cd494f37f59c728ac6591dc`, caches the exact Skywork and Qwen
+base-model revisions, checks out the pinned DMPO simulator code, installs the
+ALFWorld games, and smoke-tests both simulators:
+
+```bash
+cd /path/to/stochastic_TBRM
+./scripts/setup_agent_benchmarks.sh
+```
+
+The full base-model cache is about 25 GB. Set `TBRM_DOWNLOAD_BASE_MODELS=0` to
+defer it. Rerunning the script is safe and reuses downloaded files. The
+preflight can also be repeated independently:
+
+```bash
+.venv-experiments/bin/python scripts/check_agent_benchmarks.py \
+  --artifact-root artifacts/stochastic-tbrm-agent-benchmarks \
+  --dmpo-root benchmark_deps/DMPO \
+  --smoke-simulators
+```
+
+Evaluation uses an OpenAI-compatible local Qwen endpoint. For TBRM, serve the
+unmodified Qwen base model in one terminal and run the Skywork critic in a
+second terminal (put them on separate GPUs):
+
+```bash
+CUDA_VISIBLE_DEVICES=1 ./scripts/serve_agent_generator.sh scienceworld base
+
+# In another terminal. EPISODES defaults to 211 for ScienceWorld.
+CUDA_VISIBLE_DEVICES=0 ./scripts/run_agent_benchmark.sh scienceworld tbrm
+```
+
+ALFWorld uses the same base generator, so the server may stay running:
+
+```bash
+# EPISODES defaults to all 134 out-of-distribution test games.
+CUDA_VISIBLE_DEVICES=0 ./scripts/run_agent_benchmark.sh alfworld tbrm
+```
+
+For the published DMPO-Qwen3.5 baseline, restart the generator with the
+benchmark-specific adapter, then select the `dmpo` evaluator:
+
+```bash
+CUDA_VISIBLE_DEVICES=1 ./scripts/serve_agent_generator.sh scienceworld dmpo
+CUDA_VISIBLE_DEVICES=0 ./scripts/run_agent_benchmark.sh scienceworld dmpo
+
+# Restart the server with the ALFWorld adapter before this run.
+CUDA_VISIBLE_DEVICES=1 ./scripts/serve_agent_generator.sh alfworld dmpo
+CUDA_VISIBLE_DEVICES=0 ./scripts/run_agent_benchmark.sh alfworld dmpo
+```
+
+Use `EPISODES=1` for an end-to-end smoke run. Outputs are written beneath
+`evals/agent_benchmarks/`; `SPLIT`, `OUTPUT_DIR`, `HOST`, `PORT`, and
+`GENERATOR_API_BASE_URL` are overridable environment variables.
+For concurrent train-split rollout shards, set `GENERATOR_MAX_BATCH_SIZE` to
+the number of clients and use a small `GENERATOR_BATCH_WAIT_MS` queueing window
+(for example, `4` and `10`). Deterministic evaluation remains equivalent;
+sampling requests deliberately bypass batching.
+
 ## Current DMPO Status
 
 DMPO replay preparation and smoke training/eval have been run locally.
@@ -46,7 +128,7 @@ The instructions below are the fresh-clone path for running the DMPO workflow.
 ## Fresh Clone Setup
 
 Use Linux with a CUDA GPU for the full Skywork runs. The local environment used
-Python `3.12.8`, PyTorch `2.9.0+cu128`, Transformers `4.57.3`, PEFT `0.19.1`,
+Python `3.12.8`, PyTorch `2.9.0+cu128`, Transformers `5.15.0`, PEFT `0.19.1`,
 Accelerate `1.13.0`, and an NVIDIA RTX A6000.
 
 ```bash
@@ -559,12 +641,125 @@ Final table columns:
 
 - WebShop: `split=test`, `episodes=200`
 - ScienceWorld Seen: `split=dev`, `episodes=194`
-- ScienceWorld Unseen: `split=test`, `episodes=241`
+- ScienceWorld Unseen: `split=test`, `episodes=211` after removing authoritative
+  train/test overlap
 - ALFWorld Seen: `split=dev`, `episodes=140`
 - ALFWorld Unseen: `split=test`, `episodes=134`
 
 The DMPO paper reference numbers are stored in
 `configs/dmpo/dmpo_paper_results.json`.
+
+## Train-only outcome-diverse replay
+
+ScienceWorld and ALFWorld SFT demonstrations are all successful and therefore
+all receive label `1`. To add outcome contrast without using development or
+test interactions, collect ordinary policy rollouts on the training split and
+retain their scalar environment returns:
+
+```bash
+# Start the pinned, unmodified base policy server on an allowed GPU.
+CUDA_VISIBLE_DEVICES=0 ./scripts/serve_agent_generator.sh scienceworld base
+
+# This evaluator is CPU-side and sends generation requests to the server.
+GENERATOR_API_BASE_URL=http://127.0.0.1:8000/v1 \
+TRAJECTORY_BENCHMARK=scienceworld_phase \
+CRITIC_HISTORY_WINDOW_MESSAGES=2 \
+CUDA_VISIBLE_DEVICES=0 \
+SEED=42 ./scripts/collect_train_outcome_rollouts.sh \
+  scienceworld runs/train_outcome_rollouts
+
+./scripts/build_outcome_diverse_replay.sh \
+  scienceworld \
+  data/dmpo/scienceworld_phase_expert_train_only.jsonl \
+  data/dmpo/scienceworld_phase_train_outcome_diverse.jsonl \
+  runs/train_outcome_rollouts/scienceworld/seed_42
+```
+
+Repeat collection with distinct seeds or non-overlapping shards and pass every
+bundle directory to `build_outcome_diverse_replay.sh`. A bundle contains
+`summary.json`, `episodes.jsonl`, and `trajectories.jsonl`; do not copy the
+trajectory file without its companions.
+
+The merger fails closed unless all bundles say `split=train`, use exactly the
+same ordered macro-action vocabulary as the expert replay, preserve companion
+episode rewards exactly as trajectory scalar labels, and yield at least two
+distinct outcomes. It checks ScienceWorld
+task IDs against the pinned train/dev/test index files and removes the 54
+upstream train IDs that also occur in dev. For ALFWorld it requires the actual
+game-file provenance on every rollout and accepts only paths under
+`json_2.1.1/train`, never `valid_seen` or `valid_unseen`. The generated
+`*.report.json` records input/output hashes, policy metadata, exclusions,
+action counts, and the label histogram.
+
+Train without changing the stochastic-TBRM objective by pointing a normal
+`prepared_jsonl` dataset config at the merged file:
+
+```yaml
+dataset:
+  name: prepared_jsonl
+  benchmark_name: ScienceWorldPhase
+  data_file: data/dmpo/scienceworld_phase_train_outcome_diverse.jsonl
+  require_outcome_diversity: true
+  require_replay_audit: true
+  replay_buffer_size: 8000
+
+warm_start:
+  type: behavior_cloning
+  successful_trajectories_only: true
+
+training:
+  balance_trajectory_outcomes: true
+  trajectory_failure_fraction: 0.25
+```
+
+Behavior cloning is imitation, so the publishable phase configs imitate only
+successful training trajectories. Failed training rollouts are not discarded:
+they remain in the stochastic-TBRM replay, whose trajectory sampler balances
+success and failure outcomes so rare failures are represented in every outer
+batch. This changes neither the stochastic-TBRM loss nor evaluation policy and
+uses no development/test labels.
+
+`TRAJECTORY_BENCHMARK` and `CRITIC_HISTORY_WINDOW_MESSAGES` must match the
+expert-preparation config. The collection script defaults to
+`scienceworld_phase`/`alfworld_phase` and a two-message critic history, matching
+the phase training configs under `configs/agent_benchmarks/`. ScienceWorld
+collection additionally constrains generation to commands published as
+executable by the environment. The merger rejects a phase/base/refined mismatch
+instead of silently changing the meaning of action IDs. Collection rejects an
+adapter-backed generator and the audit report records the server-published base
+model revision, so the behavior data can be reproduced without distilling the
+DMPO baseline.
+
+Use the analogous `alfworld` collection/build commands for ALFWorld. Rollout
+policies and checkpoint selection must be fixed using training/development
+data only; held-out test evaluation remains a final locked run.
+
+The phase launcher keeps representation and action schemas aligned with those
+replays. Run each method after starting its corresponding generator server,
+then validate the completed pair before reporting it:
+
+```bash
+# Training refuses missing/single-outcome replay and existing run output.
+CUDA_VISIBLE_DEVICES=0 ./scripts/train_publishable_agent_benchmark.sh scienceworld
+
+CUDA_VISIBLE_DEVICES=0 ./scripts/run_phase_agent_benchmark.sh scienceworld tbrm
+CUDA_VISIBLE_DEVICES=0 ./scripts/run_phase_agent_benchmark.sh scienceworld dmpo
+
+PYTHONPATH=src .venv-experiments/bin/python scripts/validate_paired_agent_eval.py \
+  --tbrm-dir evals/publishable_phase/tbrm/scienceworld/test/seed_42 \
+  --baseline-dir evals/publishable_phase/dmpo/scienceworld/test/seed_42
+```
+
+The validator requires complete test runs with identical ordered task IDs,
+seed, generator, decoding settings, phase action schema, split, episode count,
+and public-action constraint setting. It also checks the server-published model
+revision and verifies that TBRM used the base generator while DMPO used an
+adapter. Development comparisons require the explicit `--allow-non-test`
+diagnostic flag.
+
+Long evaluations can be sharded with `--episode-start` and combined only after
+every shard is complete. `scripts/merge_agent_eval_shards.py` rejects gaps,
+overlaps, checkpoint changes, contract changes, and generator identity changes.
 
 ## Local Hardcoded Launchers
 

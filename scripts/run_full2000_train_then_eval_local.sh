@@ -3,6 +3,10 @@ set -euo pipefail
 
 BENCHMARK="${1:?usage: $0 <webshop|scienceworld|alfworld> <gpu> <split> <episodes>}"
 GPU="${2:?usage: $0 <webshop|scienceworld|alfworld> <gpu> <split> <episodes>}"
+if [[ "${GPU}" != "0" && "${GPU}" != "1" ]]; then
+  echo "GPU must be physical GPU 0 or 1; got ${GPU}." >&2
+  exit 2
+fi
 SPLIT="${3:?usage: $0 <webshop|scienceworld|alfworld> <gpu> <split> <episodes>}"
 EPISODES="${4:?usage: $0 <webshop|scienceworld|alfworld> <gpu> <split> <episodes>}"
 

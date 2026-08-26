@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import importlib
+import importlib.util
 import json
 from pathlib import Path
 import re
 import sys
-from typing import Any, Iterable
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Iterable
 
 import torch
 
@@ -17,6 +20,7 @@ from .action_schema import (
     MacroAction,
     UNIVERSAL_ACTION_ORDER,
     base_macro_action,
+    benchmark_action_schema,
     benchmark_valid_actions,
 )
 from .dmpo_adapter import infer_dmpo_macro_action
@@ -24,9 +28,16 @@ from .dmpo_state_features import (
     augment_dmpo_state_text,
     available_dmpo_macro_actions,
     candidate_conditioned_dmpo_state_text,
+    canonical_dmpo_history,
     structured_dmpo_command_candidates,
 )
-from .offline_data import write_trajectory_jsonl
+from .environment_actions import (
+    commands_by_macro_action,
+    executable_commands_for_policy,
+    public_environment_commands,
+)
+from .offline_data import append_trajectory_jsonl
+from .paired_eval import generator_endpoint_identity
 from .runtime import (
     build_model_from_config,
     dump_json,
@@ -36,10 +47,8 @@ from .runtime import (
     set_global_seed,
 )
 from .stochastic_tbrm import TrajectoryExample, TurnTransition
-from .webshop_click_ranker import (
-    WebShopClickRankerModel,
-    format_webshop_ranker_candidate_text,
-)
+if TYPE_CHECKING:
+    from .webshop_click_ranker import WebShopClickRankerModel
 
 
 @dataclass(frozen=True)
@@ -96,6 +105,8 @@ class DMPOEvalConfig:
     alfworld_candidate_conditioned_q: bool = False
     alfworld_candidate_limit_per_macro: int = 8
     structured_command_selection: str = "generator"
+    critic_history_window_messages: int | None = None
+    environment_valid_action_constraint: bool = False
 
 
 def parse_args() -> argparse.Namespace:
@@ -120,6 +131,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--split", default="test", choices=("train", "dev", "test"))
     parser.add_argument("--episodes", type=int, default=20)
+    parser.add_argument(
+        "--episode-start",
+        type=int,
+        default=0,
+        help="Zero-based task offset used to shard an evaluation without changing task order.",
+    )
     parser.add_argument("--seed", type=int)
     parser.add_argument("--output-dir")
     parser.add_argument(
@@ -413,6 +430,23 @@ def parse_args() -> argparse.Namespace:
             "generator to choose among candidates or take the first target-ranked candidate."
         ),
     )
+    parser.add_argument(
+        "--critic-history-window-messages",
+        type=int,
+        help=(
+            "Keep the live task plus this many recent messages in critic state; "
+            "the generator still receives the full environment history."
+        ),
+    )
+    parser.add_argument(
+        "--environment-valid-action-constraint",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Mask macros and realize the selected macro using executable commands "
+            "published by the current environment state."
+        ),
+    )
     parser.add_argument("--override", action="store_true")
     return parser.parse_args()
 
@@ -428,7 +462,7 @@ class StochasticTBRMDMPOAgent:
         generator_device_map: str | dict[str, Any] | None,
         config: DMPOEvalConfig,
         bc_reference_model=None,
-        webshop_click_ranker: WebShopClickRankerModel | None = None,
+        webshop_click_ranker: "WebShopClickRankerModel | None" = None,
     ) -> None:
         self.model = model
         self.bc_reference_model = bc_reference_model
@@ -440,6 +474,7 @@ class StochasticTBRMDMPOAgent:
         self.generator_tokenizer = None
         self.current_task_id: str | None = None
         self.last_decision: dict[str, Any] = {}
+        self.environment_valid_commands: tuple[str, ...] | None = None
         self.webshop_product_catalog: dict[str, Any] = {}
         self.webshop_product_prices: dict[str, float] = {}
         self.webshop_search_engine: Any | None = None
@@ -462,6 +497,16 @@ class StochasticTBRMDMPOAgent:
         self.webshop_pending_product_target = None
         self.webshop_pending_product_query = None
         self.webshop_pending_product_pages_advanced = 0
+        self.environment_valid_commands = None
+
+    def set_environment_valid_commands(self, commands: Iterable[str] | None) -> None:
+        """Publish current-state executable commands to the macro controller."""
+
+        self.environment_valid_commands = (
+            None
+            if commands is None
+            else executable_commands_for_policy(commands)
+        )
 
     def __call__(self, history: list[dict[str, str]]) -> str:
         state_text = self._render_state(history)
@@ -552,13 +597,33 @@ class StochasticTBRMDMPOAgent:
             return None
 
         candidates: list[tuple[MacroAction, str]] = []
+        environment_commands = (
+            self._environment_commands_by_macro(history)
+            if self.config.environment_valid_action_constraint
+            else None
+        )
         for macro_action in valid_macro_actions:
-            for command in structured_dmpo_command_candidates(
-                self.benchmark_name,
-                macro_action,
-                history,
-                limit=max(1, limit_per_macro),
-            ):
+            if environment_commands is not None:
+                commands = _rank_environment_commands(
+                    history,
+                    environment_commands.get(macro_action, ()),
+                    limit=max(1, limit_per_macro),
+                )
+            elif "phase" in self.benchmark_name.lower():
+                commands = _phase_aligned_structured_commands(
+                    self.benchmark_name,
+                    macro_action,
+                    history,
+                    limit=max(1, limit_per_macro),
+                )
+            else:
+                commands = structured_dmpo_command_candidates(
+                    self.benchmark_name,
+                    macro_action,
+                    history,
+                    limit=max(1, limit_per_macro),
+                )
+            for command in commands:
                 candidates.append((macro_action, command))
         if not candidates:
             return None
@@ -770,6 +835,22 @@ class StochasticTBRMDMPOAgent:
 
     def _state_valid_macro_actions(self, history: list[dict[str, str]]) -> tuple[MacroAction, ...]:
         benchmark_actions = benchmark_valid_actions(self.benchmark_name)
+        if self.config.environment_valid_action_constraint:
+            grouped_commands = self._environment_commands_by_macro(history)
+            if grouped_commands:
+                available_actions = tuple(
+                    action for action in benchmark_actions if grouped_commands.get(action)
+                )
+                if (
+                    _config_name(self.benchmark_name) in {"scienceworld", "sciworld"}
+                    and "phase" in self.benchmark_name.lower()
+                    and self.config.scienceworld_mask_unavailable_macros
+                ):
+                    return _scienceworld_progress_available_actions(
+                        history,
+                        available_actions,
+                    )
+                return available_actions
         config_name = _config_name(self.benchmark_name)
         if config_name in {"scienceworld", "sciworld"}:
             if self.config.scienceworld_mask_unavailable_macros:
@@ -781,6 +862,23 @@ class StochasticTBRMDMPOAgent:
             return benchmark_actions
         if config_name == "alfworld":
             if self.config.alfworld_mask_unavailable_macros:
+                if "phase" in self.benchmark_name.lower():
+                    aligned_actions = tuple(
+                        action
+                        for action in benchmark_actions
+                        if _phase_aligned_structured_commands(
+                            self.benchmark_name,
+                            action,
+                            history,
+                            limit=1,
+                        )
+                    )
+                    productive_actions = tuple(
+                        action
+                        for action in aligned_actions
+                        if action != MacroAction.AW_RECOVER
+                    )
+                    return productive_actions or aligned_actions or benchmark_actions
                 return available_dmpo_macro_actions(
                     self.benchmark_name,
                     history,
@@ -850,11 +948,16 @@ class StochasticTBRMDMPOAgent:
             actions = [action for action in actions if action != MacroAction.CLICK]
         return tuple(action for action in actions if action in benchmark_actions)
 
+
     def _schema_constrained_response(
         self,
         macro_action: MacroAction,
         history: list[dict[str, str]],
     ) -> tuple[str | None, str, dict[str, Any]]:
+        if self.config.environment_valid_action_constraint:
+            response = self._environment_constrained_response(macro_action, history)
+            if response[0] is not None:
+                return response
         config_name = _config_name(self.benchmark_name)
         if config_name in {"scienceworld", "sciworld"}:
             if self.config.scienceworld_command_executor:
@@ -892,15 +995,115 @@ class StochasticTBRMDMPOAgent:
             )
         return None, "generator", {}
 
+    def _environment_commands_by_macro(
+        self,
+        history: list[dict[str, str]],
+    ) -> dict[MacroAction, tuple[str, ...]]:
+        if self.environment_valid_commands is None:
+            return {}
+        return commands_by_macro_action(
+            self.benchmark_name,
+            self.environment_valid_commands,
+            history=history,
+        )
+
+    def _environment_constrained_response(
+        self,
+        macro_action: MacroAction,
+        history: list[dict[str, str]],
+    ) -> tuple[str | None, str, dict[str, Any]]:
+        all_candidates = self._environment_commands_by_macro(history).get(macro_action, ())
+        limit = (
+            self.config.scienceworld_candidate_limit_per_macro
+            if _config_name(self.benchmark_name) in {"scienceworld", "sciworld"}
+            else self.config.alfworld_candidate_limit_per_macro
+        )
+        candidates = list(
+            _rank_environment_commands(history, all_candidates, limit=max(1, limit))
+        )
+        debug: dict[str, Any] = {
+            "environment_valid_command_count": len(self.environment_valid_commands or ()),
+            "environment_macro_candidate_count": len(all_candidates),
+            "environment_macro_shortlist_count": len(candidates),
+        }
+        if not candidates:
+            return None, "generator", debug
+        if len(candidates) == 1:
+            selected = candidates[0]
+            debug["environment_command_choice"] = selected
+            return (
+                f"Thought: I will execute an available command of the selected type.\nAction: {selected}",
+                "environment_valid_actions",
+                debug,
+            )
+        if self.config.structured_command_selection == "first":
+            selected = candidates[0]
+            debug["environment_command_choice"] = selected
+            return (
+                f"Thought: I will execute the first available command of the selected type.\nAction: {selected}",
+                "environment_valid_actions_first",
+                debug,
+            )
+
+        selection_prompt = _structured_command_selection_prompt(
+            self.benchmark_name,
+            macro_action,
+            history,
+            candidates,
+        )
+        raw_choice = self._generate_text(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Choose one executable environment command from the candidate list. "
+                        "Return only the candidate number or exact command text."
+                    ),
+                },
+                {"role": "user", "content": selection_prompt},
+            ],
+            max_new_tokens=32,
+        )
+        raw_choice = self._cleanup_response(raw_choice)
+        selected = _parse_structured_command_choice(raw_choice, candidates)
+        debug["environment_command_choice_raw"] = raw_choice
+        if selected is None:
+            # Preserve executability even when the selector violates its output schema.
+            selected = candidates[0]
+            source = "environment_valid_actions_fallback"
+            debug["environment_command_choice_issue"] = "invalid_candidate_choice"
+        else:
+            source = "environment_valid_actions_generator"
+        debug["environment_command_choice"] = selected
+        return (
+            f"Thought: I will execute an available command of the selected type.\nAction: {selected}",
+            source,
+            debug,
+        )
+
     def _structured_command_response(
         self,
         macro_action: MacroAction,
         history: list[dict[str, str]],
     ) -> tuple[str | None, str, dict[str, Any]]:
-        candidates = structured_dmpo_command_candidates(
-            self.benchmark_name,
-            macro_action,
-            history,
+        limit = (
+            self.config.scienceworld_candidate_limit_per_macro
+            if _config_name(self.benchmark_name) in {"scienceworld", "sciworld"}
+            else self.config.alfworld_candidate_limit_per_macro
+        )
+        candidates = (
+            _phase_aligned_structured_commands(
+                self.benchmark_name,
+                macro_action,
+                history,
+                limit=max(1, limit),
+            )
+            if "phase" in self.benchmark_name.lower()
+            else structured_dmpo_command_candidates(
+                self.benchmark_name,
+                macro_action,
+                history,
+            )
         )
         debug: dict[str, Any] = {
             "structured_command_candidate_count": len(candidates),
@@ -1437,6 +1640,8 @@ class StochasticTBRMDMPOAgent:
                 price = self.webshop_product_prices.get(candidate.upper())
                 if price is not None:
                     product_price = f"${price:.2f}"
+        from .webshop_click_ranker import format_webshop_ranker_candidate_text
+
         return format_webshop_ranker_candidate_text(
             latest_user,
             macro_action,
@@ -1642,13 +1847,14 @@ class StochasticTBRMDMPOAgent:
 
     def _render_state(self, history: list[dict[str, str]]) -> str:
         critic_history = self._critic_history(history)
+        memory_history = canonical_dmpo_history(history)
         valid_actions = ", ".join(
             action.value for action in benchmark_valid_actions(self.benchmark_name)
         )
         sections = [
             ("Benchmark", self.benchmark_name),
             ("TaskId", self.current_task_id or "<unknown>"),
-            ("TurnIndex", str(_count_react_actions(critic_history))),
+            ("TurnIndex", str(_count_react_actions(memory_history))),
             ("ValidActions", valid_actions),
             ("History", self._render_conversation(critic_history) or "<empty>"),
         ]
@@ -1666,18 +1872,23 @@ class StochasticTBRMDMPOAgent:
                 self.benchmark_name,
                 state_text,
                 features=self.config.scienceworld_state_features,
+                history=memory_history,
             )
         if _config_name(self.benchmark_name) == "alfworld" and self.config.alfworld_augment_state:
             return augment_dmpo_state_text(
                 self.benchmark_name,
                 state_text,
                 features=self.config.alfworld_state_features,
+                history=memory_history,
             )
         return state_text
 
     def _critic_history(self, history: list[dict[str, str]]) -> list[dict[str, str]]:
         if _config_name(self.benchmark_name) != "webshop":
-            return history
+            return canonical_dmpo_history(
+                history,
+                recent_messages=self.config.critic_history_window_messages,
+            )
 
         boundary = _webshop_current_task_boundary(history)
         if boundary is None:
@@ -1796,6 +2007,33 @@ class StochasticTBRMDMPOAgent:
         return model, tokenizer
 
 
+def _scienceworld_progress_available_actions(
+    history: list[dict[str, str]],
+    available_actions: Iterable[MacroAction],
+) -> tuple[MacroAction, ...]:
+    """Apply phase preconditions derived only from public interaction history.
+
+    Successful ScienceWorld demonstrations always establish the room state with
+    an exploration action before targeting, collecting, operating, or placing.
+    Enforcing that episode-start precondition prevents a valid but unrelated
+    object command from terminating a task before the agent has inspected or
+    navigated the environment. Later phase choices remain entirely critic
+    controlled.
+    """
+
+    actions = tuple(available_actions)
+    live_history = canonical_dmpo_history(history)
+    has_executed_action = any(
+        item.get("role") == "assistant"
+        and _extract_action_or_none(str(item.get("content", ""))) is not None
+        for item in live_history
+    )
+    if has_executed_action:
+        return actions
+    explore = tuple(action for action in actions if action == MacroAction.SW_EXPLORE)
+    return explore or actions
+
+
 def run_episode(
     task,
     agent,
@@ -1803,10 +2041,14 @@ def run_episode(
     *,
     collect_trajectory: bool = False,
     episode_index: int = 0,
+    source_split: str | None = None,
 ):
-    import eval_agent.envs as envs
+    env_class = env_config.pop("_env_class", None)
+    if env_class is None:
+        import eval_agent.envs as envs
 
-    env = getattr(envs, env_config["env_class"])(task, **env_config)
+        env_class = getattr(envs, env_config["env_class"])
+    env = env_class(task, **env_config)
     if hasattr(agent, "start_episode"):
         agent.start_episode(task_id=str(task.task_id))
     _, state = env.reset()
@@ -1814,6 +2056,15 @@ def run_episode(
     transitions: list[TurnTransition] = []
     while not state.finished:
         try:
+            if (
+                getattr(
+                    getattr(agent, "config", None),
+                    "environment_valid_action_constraint",
+                    False,
+                )
+                and hasattr(agent, "set_environment_valid_commands")
+            ):
+                agent.set_environment_valid_commands(public_environment_commands(env))
             history_before = [dict(item) for item in state.history]
             state_text = agent._render_state(history_before) if collect_trajectory else ""
             valid_action_ids = (
@@ -1826,6 +2077,15 @@ def run_episode(
             decisions.append(decision)
             _, next_state = env.step(llm_output)
             if collect_trajectory:
+                if (
+                    getattr(
+                        getattr(agent, "config", None),
+                        "environment_valid_action_constraint",
+                        False,
+                    )
+                    and hasattr(agent, "set_environment_valid_commands")
+                ):
+                    agent.set_environment_valid_commands(public_environment_commands(env))
                 transitions.append(
                     _online_transition_from_step(
                         agent,
@@ -1833,11 +2093,13 @@ def run_episode(
                         episode_index=episode_index,
                         turn_index=len(transitions),
                         state_text=state_text,
+                        history_before=history_before,
                         history_after=[dict(item) for item in next_state.history],
                         valid_action_ids=valid_action_ids,
                         decision=decision,
                         llm_output=llm_output,
                         next_state=next_state,
+                        source_split=source_split,
                     )
                 )
             state = next_state
@@ -1870,6 +2132,14 @@ def load_dmpo_task_setup(
     part_num: int = 1,
     part_idx: int = -1,
 ):
+    # ALFWorld >=0.4 switched from eager class exports to get_environment().
+    # The vendored DMPO task wrapper still accesses AlfredTWEnv on the package,
+    # so expose the new API under the legacy name before importing that wrapper.
+    import alfworld.agents.environment as alfworld_envs
+
+    if not hasattr(alfworld_envs, "AlfredTWEnv") and hasattr(alfworld_envs, "get_environment"):
+        alfworld_envs.AlfredTWEnv = alfworld_envs.get_environment("AlfredTWEnv")
+
     import eval_agent.tasks as tasks
 
     config_name = _config_name(benchmark_name)
@@ -1898,7 +2168,42 @@ def load_dmpo_task_setup(
 
     task_class = getattr(tasks, exp_config["task"]["task_class"])
     all_tasks, total_tasks = task_class.load_tasks(split, part_num=part_num, part_idx=part_idx)
+    env_config["_env_class"] = _load_dmpo_env_class(dmpo_root, env_config["env_class"])
     return all_tasks, total_tasks, env_config
+
+
+def _load_dmpo_env_class(dmpo_root: Path, class_name: str):
+    """Load one DMPO wrapper without importing its eager all-benchmark package.
+
+    DMPO's ``eval_agent.envs.__init__`` imports WebShop even for ScienceWorld
+    and ALFWorld, which otherwise forces the entire WebShop dependency stack.
+    """
+
+    module_names = {
+        "SciWorldEnv": "sciworld_env",
+        "AlfWorldEnv": "alfworld_env",
+        "WebShopEnv": "webshop_env",
+    }
+    module_name = module_names[class_name]
+    package_name = "eval_agent.envs"
+    package_dir = dmpo_root / "eval_agent/envs"
+    package = sys.modules.get(package_name)
+    if package is None:
+        package = ModuleType(package_name)
+        package.__path__ = [str(package_dir)]  # type: ignore[attr-defined]
+        package.__package__ = package_name
+        sys.modules[package_name] = package
+        base_spec = importlib.util.spec_from_file_location(
+            f"{package_name}.base", package_dir / "base.py"
+        )
+        if base_spec is None or base_spec.loader is None:
+            raise ImportError(f"Unable to load DMPO environment base from {package_dir}")
+        base_module = importlib.util.module_from_spec(base_spec)
+        sys.modules[base_spec.name] = base_module
+        base_spec.loader.exec_module(base_module)
+        package.BaseEnv = base_module.BaseEnv  # type: ignore[attr-defined]
+    module = importlib.import_module(f"{package_name}.{module_name}")
+    return getattr(module, class_name)
 
 
 def summarize(records: list[dict[str, Any]]) -> dict[str, float | int]:
@@ -1916,6 +2221,54 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, float | int]:
         "success_rate": sum(1 for record in records if record["success"]) / len(records),
         "avg_steps": sum(record["steps"] for record in records) / len(records),
     }
+
+
+def validate_checkpoint_eval_contract(checkpoint_dir: Path, benchmark_name: str) -> None:
+    """Reject checkpoints whose macro semantics cannot match this evaluation."""
+
+    metadata_path = checkpoint_dir / "metadata.json"
+    if not metadata_path.is_file():
+        raise FileNotFoundError(f"Checkpoint metadata not found: {metadata_path}")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    trained_benchmark = str(metadata.get("benchmark", "")).strip()
+    if not trained_benchmark:
+        raise ValueError(f"Checkpoint metadata lacks benchmark: {metadata_path}")
+    expected_schema = benchmark_action_schema(benchmark_name).name
+    try:
+        trained_schema = benchmark_action_schema(trained_benchmark).name
+    except KeyError as exc:
+        raise ValueError(
+            f"Checkpoint benchmark {trained_benchmark!r} has no known action schema."
+        ) from exc
+    if trained_schema != expected_schema:
+        raise ValueError(
+            f"Checkpoint was trained for {trained_benchmark}, but evaluation uses "
+            f"{_display_benchmark(benchmark_name)}."
+        )
+    if "phase" in expected_schema:
+        dataset_summary = metadata.get("dataset_summary")
+        if not isinstance(dataset_summary, dict):
+            raise ValueError("Phase checkpoint lacks its audited dataset summary.")
+        outcomes = dataset_summary.get("outcome_histogram")
+        if not isinstance(outcomes, dict) or len(outcomes) < 2:
+            raise ValueError("Phase checkpoint was not trained on outcome-diverse replay.")
+        source_hashes = dataset_summary.get("source_sha256")
+        if not isinstance(source_hashes, dict) or not source_hashes:
+            raise ValueError("Phase checkpoint lacks replay input hashes.")
+    expected_order = [action.value for action in UNIVERSAL_ACTION_ORDER]
+    recorded_order = metadata.get("universal_action_order")
+    if "phase" in expected_schema and recorded_order is None:
+        raise ValueError("Phase checkpoint lacks the universal action ordering.")
+    if recorded_order is not None and list(recorded_order) != expected_order:
+        raise ValueError("Checkpoint universal action ordering differs from this checkout.")
+    required_action_id = max(
+        UNIVERSAL_ACTION_ORDER.index(action)
+        for action in benchmark_valid_actions(benchmark_name)
+    )
+    if int(metadata.get("num_actions", 0)) <= required_action_id:
+        raise ValueError(
+            f"Checkpoint action head cannot score {_display_benchmark(benchmark_name)} actions."
+        )
 
 
 def _attach_webshop_product_catalog(
@@ -1971,6 +2324,11 @@ def main() -> None:
     ).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    validate_checkpoint_eval_contract(
+        Path(args.checkpoint_dir).expanduser().resolve(),
+        benchmark_name,
+    )
+
     model = build_model_from_config(config, checkpoint_dir=args.checkpoint_dir)
     model.eval()
     bc_reference_model = None
@@ -1982,6 +2340,8 @@ def main() -> None:
 
     webshop_click_ranker = None
     if args.webshop_click_ranker_checkpoint:
+        from .webshop_click_ranker import WebShopClickRankerModel
+
         model_cfg = config.get("model", {})
         webshop_click_ranker = WebShopClickRankerModel.from_checkpoint(
             args.webshop_click_ranker_checkpoint,
@@ -2064,14 +2424,37 @@ def main() -> None:
             alfworld_candidate_conditioned_q=args.alfworld_candidate_conditioned_q,
             alfworld_candidate_limit_per_macro=args.alfworld_candidate_limit_per_macro,
             structured_command_selection=args.structured_command_selection,
+            critic_history_window_messages=args.critic_history_window_messages,
+            environment_valid_action_constraint=args.environment_valid_action_constraint,
         ),
         bc_reference_model=bc_reference_model,
         webshop_click_ranker=webshop_click_ranker,
     )
 
     records: list[dict[str, Any]] = []
-    online_trajectories: list[TrajectoryExample] = []
+    endpoint_identity = (
+        generator_endpoint_identity(
+            args.generator_api_base_url,
+            api_key=args.generator_api_key,
+            timeout=min(args.request_timeout, 10.0),
+        )
+        if args.generator_api_base_url
+        else None
+    )
+    if endpoint_identity is not None and endpoint_identity.get("id") != args.generator_model:
+        raise ValueError(
+            f"Generator endpoint serves {endpoint_identity.get('id')!r}, "
+            f"but --generator-model is {args.generator_model!r}."
+        )
     records_path = output_dir / "episodes.jsonl"
+    trajectory_path = (
+        Path(args.offline_trajectory_file).expanduser().resolve()
+        if args.offline_trajectory_file
+        else None
+    )
+    if trajectory_path is not None:
+        trajectory_path.parent.mkdir(parents=True, exist_ok=True)
+        trajectory_path.open("w", encoding="utf-8").close()
     try:
         import os
 
@@ -2084,7 +2467,9 @@ def main() -> None:
         _attach_webshop_product_catalog(agent, env_config)
         with records_path.open("w", encoding="utf-8") as handle:
             for episode_index, task in enumerate(tasks_iter):
-                if episode_index >= args.episodes:
+                if episode_index < args.episode_start:
+                    continue
+                if episode_index >= args.episode_start + args.episodes:
                     break
                 state, decisions, trajectory = run_episode(
                     task,
@@ -2092,15 +2477,22 @@ def main() -> None:
                     dict(env_config),
                     collect_trajectory=args.offline_trajectory_file is not None,
                     episode_index=episode_index,
+                    source_split=args.split,
                 )
                 if trajectory is not None:
-                    online_trajectories.append(trajectory)
+                    assert trajectory_path is not None
+                    append_trajectory_jsonl(trajectory_path, trajectory)
                 record = {
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                     "benchmark": _display_benchmark(benchmark_name),
                     "split": args.split,
                     "episode_index": episode_index,
                     "task_id": str(task.task_id),
+                    "task_game_file": (
+                        str(task.game_file)
+                        if getattr(task, "game_file", None) is not None
+                        else None
+                    ),
                     "success": bool(state.success),
                     "reward": state.reward,
                     "steps": state.steps,
@@ -2114,9 +2506,6 @@ def main() -> None:
 
         os.chdir(previous_cwd)
 
-    if args.offline_trajectory_file:
-        write_trajectory_jsonl(args.offline_trajectory_file, online_trajectories)
-
     dump_json(
         output_dir / "summary.json",
         {
@@ -2127,8 +2516,43 @@ def main() -> None:
             "benchmark": _display_benchmark(benchmark_name),
             "split": args.split,
             "episodes_requested": args.episodes,
+            "episode_start": args.episode_start,
             "episodes_completed": len(records),
             "seed": seed,
+            "generator_endpoint": endpoint_identity,
+            "evaluation_contract": {
+                "environment_benchmark": _display_benchmark(_config_name(benchmark_name)),
+                "action_schema": benchmark_action_schema(benchmark_name).name,
+                "split": args.split,
+                "episode_start": args.episode_start,
+                "episodes_requested": args.episodes,
+                "episodes_completed": len(records),
+                "seed": seed,
+                "generator_model": args.generator_model,
+                "max_new_tokens": args.max_new_tokens,
+                "generation_temperature": args.generation_temperature,
+                "top_p": args.top_p,
+                "do_sample": args.do_sample,
+                "environment_valid_action_constraint": args.environment_valid_action_constraint,
+                "environment_command_limit": (
+                    args.scienceworld_candidate_limit_per_macro
+                    if _config_name(benchmark_name) in {"scienceworld", "sciworld"}
+                    else args.alfworld_candidate_limit_per_macro
+                ),
+                "action_interface": (
+                    "scienceworld_public_environment_commands"
+                    if args.environment_valid_action_constraint
+                    else (
+                        "alfworld_observation_derived_candidates"
+                        if (
+                            _config_name(benchmark_name) == "alfworld"
+                            and args.alfworld_command_executor
+                            and args.alfworld_mask_unavailable_macros
+                        )
+                        else "generator_free_text"
+                    )
+                ),
+            },
             "policy": asdict(agent.config),
             "summary": summarize(records),
         },
@@ -2146,14 +2570,30 @@ def _online_transition_from_step(
     episode_index: int,
     turn_index: int,
     state_text: str,
+    history_before: list[dict[str, str]],
     history_after: list[dict[str, str]],
     valid_action_ids: tuple[int, ...],
     decision: dict[str, Any],
     llm_output: str,
     next_state,
+    source_split: str | None = None,
 ) -> TurnTransition:
-    macro_action = MacroAction(str(decision["macro_action"]))
+    selected_macro_action = MacroAction(str(decision["macro_action"]))
     action_payload = _extract_action_or_none(llm_output) or ""
+    macro_action = selected_macro_action
+    macro_inference_issue = None
+    if action_payload:
+        try:
+            macro_action = infer_dmpo_macro_action(
+                agent.benchmark_name,
+                action_payload,
+                history=history_before,
+            )
+        except ValueError as exc:
+            macro_inference_issue = str(exc)
+    executed_action_id = UNIVERSAL_ACTION_ORDER.index(macro_action)
+    if executed_action_id not in valid_action_ids:
+        valid_action_ids = (*valid_action_ids, executed_action_id)
     next_valid_action_ids = (
         ()
         if bool(next_state.finished)
@@ -2183,7 +2623,14 @@ def _online_transition_from_step(
             "task_id": str(task.task_id),
             "response_action": decision.get("response_action"),
             "response_source": decision.get("response_source"),
-            "macro_action": decision.get("macro_action"),
+            "selected_macro_action": selected_macro_action.value,
+            "executed_macro_action": macro_action.value,
+            "macro_action_mismatch": macro_action != selected_macro_action,
+            "macro_inference_issue": macro_inference_issue,
+            "source_split": source_split,
+            "task_game_file": (
+                str(task.game_file) if getattr(task, "game_file", None) is not None else None
+            ),
         },
     )
 
@@ -2987,6 +3434,87 @@ def _structured_command_selection_prompt(
         f"Recent actions:\n{recent_text}\n\n"
         f"Candidate commands:\n{candidate_lines}"
     )
+
+
+def _phase_aligned_structured_commands(
+    benchmark_name: str,
+    macro_action: MacroAction,
+    history: list[dict[str, str]],
+    *,
+    limit: int,
+) -> tuple[str, ...]:
+    """Keep executor commands whose inferred phase matches the critic decision."""
+
+    candidates = structured_dmpo_command_candidates(
+        benchmark_name,
+        macro_action,
+        history,
+        limit=64,
+    )
+    aligned: list[str] = []
+    for command in candidates:
+        try:
+            inferred = infer_dmpo_macro_action(
+                benchmark_name,
+                command,
+                history=history,
+            )
+        except ValueError:
+            continue
+        if inferred == macro_action:
+            aligned.append(command)
+        if len(aligned) >= max(1, int(limit)):
+            break
+    return tuple(aligned)
+
+
+def _rank_environment_commands(
+    history: list[dict[str, str]],
+    commands: Iterable[str],
+    *,
+    limit: int,
+) -> tuple[str, ...]:
+    """Rank public commands using only the task, observation, and recent actions."""
+
+    candidates = tuple(commands)
+    task = _dmpo_task_goal_from_history("scienceworld", history)
+    latest = _latest_user_content(history)
+    recent = {
+        _normalize_command_text(action)
+        for item in history[-12:]
+        if item.get("role") == "assistant"
+        for action in [_extract_action_or_none(item.get("content", ""))]
+        if action
+    }
+    stopwords = {
+        "a", "an", "and", "in", "into", "of", "on", "or", "the", "to", "with",
+        "activate", "close", "connect", "deactivate", "disconnect", "examine", "focus",
+        "look", "mix", "move", "pick", "pour", "put", "read", "take", "teleport", "use",
+    }
+
+    def tokens(text: str) -> set[str]:
+        return {
+            token
+            for token in re.findall(r"[a-z0-9]+", text.lower())
+            if token not in stopwords and len(token) > 1
+        }
+
+    task_tokens = tokens(task)
+    observation_tokens = tokens(latest)
+    generic = {"agent", "air", "inventory", "object"}
+
+    def score(indexed: tuple[int, str]) -> tuple[int, int]:
+        index, command = indexed
+        command_tokens = tokens(command)
+        value = 3 * len(command_tokens & task_tokens)
+        value += 2 * len(command_tokens & observation_tokens)
+        value -= len(command_tokens & generic)
+        if _normalize_command_text(command) in recent:
+            value -= 6
+        return value, -index
+
+    ranked = sorted(enumerate(candidates), key=score, reverse=True)
+    return tuple(command for _, command in ranked[: max(1, limit)])
 
 
 def _dmpo_task_goal_from_history(
